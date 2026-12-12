@@ -42,6 +42,7 @@ class DPConfig:
     noise_multiplier: float = 1.0  # sigma; noise std is sigma * C
     expected_batch_size: int = 256 # q = expected_batch_size / dataset_size
     lr: float = 1e-3
+    physical_batch_size: int = 32  # per-example grads are computed this many at a time (memory only; no effect on privacy)
 
 
 def poisson_batch_indices(n: int, sample_rate: float, generator: Optional[torch.Generator] = None) -> torch.Tensor:
@@ -81,14 +82,17 @@ class DPSGDTrainer:
                 f"another step would exceed epsilon={cfg.epsilon} (spent {self.accountant.get_epsilon():.3f})")
         self.model.train()
         B = inputs.shape[0]
-        if B == 0:
-            # An empty Poisson batch still consumes budget and still gets noise.
-            summed = {n: torch.zeros_like(p) for n, p in self.model.named_parameters()}
-        else:
-            g = self._per_sample_grads(inputs, targets)
-            norms = torch.sqrt(sum(v.reshape(B, -1).pow(2).sum(1) for v in g.values()))
+        summed = {n: torch.zeros_like(p) for n, p in self.model.named_parameters()}
+        # An empty Poisson batch still consumes budget and still gets noise (loop body just doesn't run).
+        for start in range(0, B, cfg.physical_batch_size):
+            xb = inputs[start:start + cfg.physical_batch_size]
+            yb = targets[start:start + cfg.physical_batch_size]
+            g = self._per_sample_grads(xb, yb)
+            b = xb.shape[0]
+            norms = torch.sqrt(sum(v.reshape(b, -1).pow(2).sum(1) for v in g.values()))
             factor = (cfg.max_grad_norm / (norms + 1e-6)).clamp(max=1.0)
-            summed = {n: (v * factor.view(-1, *[1] * (v.dim() - 1))).sum(0) for n, v in g.items()}
+            for n, v in g.items():
+                summed[n] += (v * factor.view(-1, *[1] * (v.dim() - 1))).sum(0)
 
         std = cfg.noise_multiplier * cfg.max_grad_norm
         for n, p in self.model.named_parameters():

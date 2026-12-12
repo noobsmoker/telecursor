@@ -1,314 +1,277 @@
 """
-Training script for Stage 1 Cursor Dynamics Model
+Training script for the Stage 1 Cursor Dynamics model.
+
+Differential privacy is ON by default (config `privacy.enable_dp`). With DP:
+  * each step uses Poisson-sampled batches, per-example gradient clipping and Gaussian noise
+    (privacy/dp_sgd), and the Renyi-DP accountant tracks epsilon;
+  * the noise multiplier is calibrated so the planned number of steps lands on the target epsilon;
+  * training stops rather than exceed the budget;
+  * `privacy_report.json` and every checkpoint record the guarantee that was actually achieved.
+
+The privacy unit is one TRAJECTORY. If one person contributes many trajectories, the guarantee is
+per trajectory, not per person. Validation-set loss is used to pick the "best" checkpoint and is not
+covered by the accountant (it spends budget on the validation data, not the training data).
+
+Run with --no-dp for a non-private baseline; checkpoints are then marked `dp: false`.
 """
 
-import torch
-import torch.nn as nn
-from torch.utils.data import Dataset, DataLoader
-import yaml
-import json
 import argparse
-from pathlib import Path
-from tqdm import tqdm
-import numpy as np
+import dataclasses
+import json
 import logging
+import math
+import sys
+from pathlib import Path
 
-from model import CursorDynamicsModel, CursorConfig, CursorTokenizer, CursorDataset
+import torch
+import yaml
 
-# O-009: Mixed precision training (AMP)
-scaler = torch.cuda.amp.GradScaler() if torch.cuda.is_available() else None
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent.parent))
+
+from model import CursorConfig, CursorDataset, CursorDynamicsModel, CursorTokenizer  # noqa: E402
+from privacy.dp_sgd.accountant import get_noise_multiplier  # noqa: E402
+from privacy.dp_sgd.trainer import DPConfig, DPSGDTrainer, PrivacyBudgetExceeded, poisson_batch_indices  # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("train")
 
 
-def load_config(config_path: str) -> dict:
-    """Load configuration from YAML file"""
-    with open(config_path) as f:
+# ----------------------------------------------------------------------------- config / data
+
+def load_config(path):
+    with open(path) as f:
         return yaml.safe_load(f)
 
 
-def load_trajectories(data_dir: Path, split: str = 'train'):
-    """Load trajectories from JSONL files"""
-    trajectories = []
-    data_file = data_dir / f'{split}.jsonl'
-    
-    if not data_file.exists():
-        logger.warning(f"Data file not found: {data_file}, using empty dataset")
-        return trajectories
-    
-    with open(data_file) as f:
+def build_model_config(cfg: dict, lr_override=None) -> CursorConfig:
+    """Config lives under model.architecture (older flat layout under `model` still works)."""
+    model_section = cfg.get("model", {})
+    arch = dict(model_section.get("architecture", model_section))
+    physics = arch.pop("physics_constraints", {})
+    training = cfg.get("training", {})
+    allowed = {f.name for f in dataclasses.fields(CursorConfig)}
+    kwargs = {k: v for k, v in arch.items() if k in allowed}
+    kwargs["learning_rate"] = lr_override or training.get("lr", 3e-4)
+    kwargs["weight_decay"] = training.get("weight_decay", 0.1)
+    kwargs["gradient_checkpointing"] = training.get("gradient_checkpointing", True)
+    kwargs["max_velocity"] = physics.get("max_velocity", 5000)
+    kwargs["max_acceleration"] = physics.get("max_acceleration", 50000)
+    kwargs["jerk_penalty_weight"] = physics.get("jerk_penalty_weight", 0.1)
+    return CursorConfig(**kwargs)
+
+
+def load_trajectories(data_dir: Path, split: str):
+    path = data_dir / f"{split}.jsonl"
+    if not path.exists():
+        logger.warning("Data file not found: %s", path)
+        return []
+    out = []
+    with open(path) as f:
         for line in f:
             try:
-                trajectory = json.loads(line)
-                trajectories.append(trajectory)
+                out.append(json.loads(line))
             except json.JSONDecodeError:
                 continue
-    
-    logger.info(f"Loaded {len(trajectories)} trajectories from {split}")
-    return trajectories
+    logger.info("Loaded %d trajectories from %s", len(out), split)
+    return out
 
 
-def train_epoch(model, dataloader, optimizer, scheduler, config, device, use_checkpoint: bool = False):
-    """Train for one epoch with mixed precision (AMP)"""
-    model.train()
-    total_loss = 0
-    total_position_loss = 0
-    total_physics_loss = 0
-    
-    pbar = tqdm(dataloader, desc="Training")
-    for batch_idx, (inputs, targets) in enumerate(pbar):
-        inputs = inputs.to(device)
-        targets = targets.to(device)
-        
-        optimizer.zero_grad()
-        
-        # O-009: Mixed precision training with AMP
-        with torch.cuda.amp.autocast() if device.type == 'cuda' else torch.no_grad():
-            # Forward pass with gradient checkpointing if enabled
-            outputs = model(inputs, use_checkpoint=use_checkpoint)
-            loss_dict = model.compute_loss(outputs, targets, config)
-            loss = loss_dict['total']
-        
-        # O-009: Scale loss and backward with GradScaler
-        if device.type == 'cuda' and scaler is not None:
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(
-                model.parameters(),
-                config.get('gradient_clipping', 1.0)
-            )
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(
-                model.parameters(),
-                config.get('gradient_clipping', 1.0)
-            )
-            optimizer.step()
-        
-        scheduler.step()
-        
-        # Logging
-        total_loss += loss.item()
-        total_position_loss += loss_dict['position'].item()
-        total_physics_loss += loss_dict['physics'].item()
-        
-        pbar.set_postfix({
-            'loss': f"{loss.item():.4f}",
-            'pos': f"{loss_dict['position'].item():.4f}"
-        })
-    
-    return {
-        'loss': total_loss / len(dataloader),
-        'position_loss': total_position_loss / len(dataloader),
-        'physics_loss': total_physics_loss / len(dataloader)
-    }
+def make_lr_lambda(total_steps: int, warmup_steps: int, min_lr_ratio: float):
+    warmup = max(1, min(warmup_steps, total_steps // 10))
+    decay_start = int(total_steps * 0.9)
 
-
-def validate(model, dataloader, config, device):
-    """Validate the model"""
-    model.eval()
-    total_loss = 0
-    total_position_loss = 0
-    total_physics_loss = 0
-    
-    with torch.no_grad():
-        for inputs, targets in tqdm(dataloader, desc="Validation"):
-            inputs = inputs.to(device)
-            targets = targets.to(device)
-            
-            outputs = model(inputs, use_checkpoint=False)
-            loss_dict = model.compute_loss(outputs, targets, config)
-            
-            total_loss += loss_dict['total'].item()
-            total_position_loss += loss_dict['position'].item()
-            total_physics_loss += loss_dict['physics'].item()
-    
-    return {
-        'loss': total_loss / len(dataloader),
-        'position_loss': total_position_loss / len(dataloader),
-        'physics_loss': total_physics_loss / len(dataloader)
-    }
-
-
-def main():
-    parser = argparse.ArgumentParser(description='Train Stage 1 Cursor Dynamics Model')
-    parser.add_argument('--config', type=str, default='config.yaml',
-                        help='Path to config file')
-    parser.add_argument('--data-dir', type=str, required=True,
-                        help='Path to data directory')
-    parser.add_argument('--output-dir', type=str, default='checkpoints',
-                        help='Output directory for checkpoints')
-    parser.add_argument('--resume', type=str, default=None,
-                        help='Resume from checkpoint')
-    parser.add_argument('--epochs', type=int, default=10,
-                        help='Number of epochs')
-    parser.add_argument('--batch-size', type=int, default=32,
-                        help='Batch size')
-    parser.add_argument('--lr', type=float, default=None,
-                        help='Learning rate (overrides config)')
-    args = parser.parse_args()
-    
-    # Load config
-    config_dict = load_config(args.config)
-    
-    # Extract model config
-    model_config_dict = config_dict.get('model', {})
-    training_config = config_dict.get('training', {})
-    
-    # Create CursorConfig
-    config = CursorConfig(
-        d_model=model_config_dict.get('d_model', 768),
-        n_layers=model_config_dict.get('n_layers', 12),
-        n_heads=model_config_dict.get('n_heads', 12),
-        d_ff=model_config_dict.get('d_ff', 3072),
-        dropout=model_config_dict.get('dropout', 0.1),
-        max_seq_len=model_config_dict.get('max_seq_len', 4096),
-        learning_rate=args.lr or training_config.get('lr', 3e-4),
-        weight_decay=training_config.get('weight_decay', 0.1),
-        gradient_checkpointing=training_config.get('gradient_checkpointing', True),
-    )
-    
-    # Add physics constraints from config
-    physics = model_config_dict.get('physics_constraints', {})
-    config.max_velocity = physics.get('max_velocity', 5000)
-    config.max_acceleration = physics.get('max_acceleration', 50000)
-    config.jerk_penalty_weight = physics.get('jerk_penalty_weight', 0.1)
-    
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    logger.info(f"Using device: {device}")
-    
-    # Create output directory
-    output_dir = Path(args.output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    
-    # Model
-    model = CursorDynamicsModel(config).to(device)
-    logger.info(f"Model parameters: {sum(p.numel() for p in model.parameters()):,}")
-    
-    # Compile for performance (PyTorch 2.0+)
-    if hasattr(torch, 'compile'):
-        logger.info("Compiling model with torch.compile()")
-        model = torch.compile(model)
-    
-    # Optimizer
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=config.learning_rate,
-        weight_decay=config.weight_decay,
-        betas=tuple(training_config.get('betas', [0.9, 0.95])),
-        eps=training_config.get('eps', 1e-8)
-    )
-    
-    # Learning rate scheduler
-    warmup_steps = training_config.get('warmup_steps', 2000)
-    total_steps = training_config.get('stable_steps', 480000) + training_config.get('decay_steps', 20000)
-    
-    def lr_lambda(step):
-        if step < warmup_steps:
-            return step / warmup_steps
-        elif step < warmup_steps + training_config.get('stable_steps', 480000):
+    def fn(step):
+        if step < warmup:
+            return (step + 1) / warmup
+        if step < decay_start:
             return 1.0
-        else:
-            decay_steps = step - warmup_steps - training_config.get('stable_steps', 480000)
-            min_lr_ratio = training_config.get('min_lr_ratio', 0.1)
-            return max(min_lr_ratio, 1 - decay_steps / training_config.get('decay_steps', 20000))
-    
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
-    
-    # Resume from checkpoint
-    start_epoch = 0
-    if args.resume:
-        checkpoint = torch.load(args.resume)
-        model.load_state_dict(checkpoint['model_state'])
-        optimizer.load_state_dict(checkpoint['optimizer_state'])
-        scheduler.load_state_dict(checkpoint['scheduler_state'])
-        start_epoch = checkpoint.get('epoch', 0)
-        logger.info(f"Resumed from epoch {start_epoch}")
-    
-    # Data
-    train_trajectories = load_trajectories(Path(args.data_dir), 'train')
-    val_trajectories = load_trajectories(Path(args.data_dir), 'val')
-    
+        frac = (step - decay_start) / max(1, total_steps - decay_start)
+        return max(min_lr_ratio, 1.0 - frac * (1.0 - min_lr_ratio))
+    return fn
+
+
+def loss_total(model, config):
+    return lambda outputs, targets: model.compute_loss(outputs, targets, config)["total"]
+
+
+@torch.no_grad()
+def validate(model, dataset, config, device, batch_size):
+    if len(dataset) == 0:
+        return None
+    model.eval()
+    total, n = 0.0, 0
+    for start in range(0, len(dataset), batch_size):
+        batch = torch.stack([dataset[i] for i in range(start, min(start + batch_size, len(dataset)))]).to(device)
+        d = model.compute_loss(model(batch, use_checkpoint=False), batch, config)
+        total += d["total"].item() * batch.shape[0]
+        n += batch.shape[0]
+    return total / n
+
+
+# ----------------------------------------------------------------------------- training
+
+def train_private(model, config, train_ds, val_ds, cfg, args, device, out_dir, privacy_cfg):
+    n = len(train_ds)
+    q = min(1.0, args.batch_size / n)
+    steps_per_epoch = max(1, round(1 / q))
+    total_steps = steps_per_epoch * args.epochs
+
+    sigma = privacy_cfg.get("noise_multiplier")
+    if sigma is None:
+        sigma = get_noise_multiplier(privacy_cfg["epsilon"], privacy_cfg["delta"], q, total_steps)
+        logger.info("Calibrated noise multiplier sigma=%.3f for epsilon=%.2f over %d steps (q=%.4f)",
+                    sigma, privacy_cfg["epsilon"], total_steps, q)
+
+    dp_cfg = DPConfig(epsilon=privacy_cfg["epsilon"], delta=privacy_cfg["delta"],
+                      max_grad_norm=privacy_cfg["max_grad_norm"], noise_multiplier=sigma,
+                      expected_batch_size=args.batch_size, lr=config.learning_rate,
+                      physical_batch_size=privacy_cfg.get("physical_batch_size", 8))
+    training = cfg.get("training", {})
+    optimizer = torch.optim.AdamW(model.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay,
+                                  betas=tuple(training.get("betas", [0.9, 0.95])), eps=training.get("eps", 1e-8))
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer, make_lr_lambda(total_steps, training.get("warmup_steps", 2000), training.get("min_lr_ratio", 0.1)))
+    trainer = DPSGDTrainer(model, loss_total(model, config), dp_cfg, dataset_size=n, optimizer=optimizer)
+
+    history, stopped_early, best_val = [], False, math.inf
+    for epoch in range(args.epochs):
+        for _ in range(steps_per_epoch):
+            idx = poisson_batch_indices(n, q)
+            if len(idx):
+                batch = torch.stack([train_ds[int(i)] for i in idx]).to(device)
+            else:
+                batch = torch.zeros(0, train_ds[0].shape[0], 11, dtype=torch.long, device=device)
+            try:
+                budget = trainer.train_step(batch, batch)
+            except PrivacyBudgetExceeded as e:
+                logger.warning("Stopping: %s", e)
+                stopped_early = True
+                break
+            scheduler.step()
+        budget = trainer.get_privacy_budget()
+        val = validate(model, val_ds, config, device, args.batch_size)
+        history.append({"epoch": epoch + 1, "epsilon": budget["epsilon"], "val_loss": val})
+        logger.info("epoch %d/%d  epsilon=%.3f/%.2f  val_loss=%s", epoch + 1, args.epochs, budget["epsilon"],
+                    privacy_cfg["epsilon"], f"{val:.4f}" if val is not None else "n/a")
+        if val is not None and val < best_val:
+            best_val = val
+            save(out_dir / "best_model.pt", model, cfg, epoch, privacy=privacy_record(trainer, privacy_cfg, n, q, args))
+        if stopped_early:
+            break
+
+    record = privacy_record(trainer, privacy_cfg, n, q, args)
+    record["stopped_early_on_budget"] = stopped_early
+    return record, history
+
+
+def privacy_record(trainer, privacy_cfg, n, q, args):
+    b = trainer.get_privacy_budget()
+    return {
+        "dp": True, "epsilon_spent": b["epsilon"], "target_epsilon": privacy_cfg["epsilon"],
+        "delta": privacy_cfg["delta"], "noise_multiplier": b["noise_multiplier"],
+        "max_grad_norm": privacy_cfg["max_grad_norm"], "sample_rate": q, "steps": b["steps"],
+        "dataset_size": n, "expected_batch_size": args.batch_size, "privacy_unit": "trajectory",
+        "sampling": "poisson", "accountant": "rdp_sampled_gaussian",
+        "caveat": "validation loss used for checkpoint selection is not accounted for",
+    }
+
+
+def train_non_private(model, config, train_ds, val_ds, cfg, args, device, out_dir):
+    logger.warning("Training WITHOUT differential privacy (--no-dp). Checkpoints are marked dp=false.")
+    training = cfg.get("training", {})
+    optimizer = torch.optim.AdamW(model.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay,
+                                  betas=tuple(training.get("betas", [0.9, 0.95])), eps=training.get("eps", 1e-8))
+    steps_per_epoch = max(1, math.ceil(len(train_ds) / args.batch_size))
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, make_lr_lambda(
+        steps_per_epoch * args.epochs, training.get("warmup_steps", 2000), training.get("min_lr_ratio", 0.1)))
+    history, best_val = [], math.inf
+    for epoch in range(args.epochs):
+        model.train()
+        perm = torch.randperm(len(train_ds))
+        total = 0.0
+        for start in range(0, len(train_ds), args.batch_size):
+            batch = torch.stack([train_ds[int(i)] for i in perm[start:start + args.batch_size]]).to(device)
+            loss = model.compute_loss(model(batch, use_checkpoint=config.gradient_checkpointing), batch, config)["total"]
+            optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), training.get("gradient_clipping", 1.0))
+            optimizer.step()
+            scheduler.step()
+            total += loss.item()
+        val = validate(model, val_ds, config, device, args.batch_size)
+        history.append({"epoch": epoch + 1, "train_loss": total / steps_per_epoch, "val_loss": val})
+        logger.info("epoch %d/%d  train_loss=%.4f  val_loss=%s", epoch + 1, args.epochs, total / steps_per_epoch,
+                    f"{val:.4f}" if val is not None else "n/a")
+        if val is not None and val < best_val:
+            best_val = val
+            save(out_dir / "best_model.pt", model, cfg, epoch, privacy={"dp": False})
+    return {"dp": False}, history
+
+
+def save(path, model, cfg, epoch, privacy):
+    torch.save({"epoch": epoch, "model_state": model.state_dict(), "config": cfg, "privacy": privacy}, path)
+
+
+# ----------------------------------------------------------------------------- entry point
+
+def run_training(args) -> dict:
+    cfg = load_config(args.config)
+    config = build_model_config(cfg, args.lr)
+    device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(args.seed)
+
+    privacy_cfg = dict(cfg.get("privacy", {}))
+    use_dp = privacy_cfg.get("enable_dp", True) and not args.no_dp
+    for key, val in (("epsilon", args.epsilon), ("delta", args.delta), ("max_grad_norm", args.max_grad_norm),
+                     ("noise_multiplier", args.noise_multiplier)):
+        if val is not None:
+            privacy_cfg[key] = val
+    privacy_cfg.setdefault("epsilon", 3.0); privacy_cfg.setdefault("delta", 1e-5)
+    privacy_cfg.setdefault("max_grad_norm", 1.0)
+
+    model = CursorDynamicsModel(config).to(device)
+    logger.info("Model parameters: %s", f"{sum(p.numel() for p in model.parameters()):,}")
+
+    data_dir = Path(args.data_dir)
+    ctx = cfg.get("training", {}).get("sequence_length", 2048)
     tokenizer = CursorTokenizer(config)
-    sequence_length = training_config.get('sequence_length', 2048)
-    
-    train_dataset = CursorDataset(train_trajectories, tokenizer, context_length=sequence_length)
-    val_dataset = CursorDataset(val_trajectories, tokenizer, context_length=sequence_length)
-    
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=args.batch_size,
-        shuffle=True,
-        num_workers=4,
-        pin_memory=True
-    )
-    
-    val_loader = DataLoader(
-        val_dataset,
-        batch_size=args.batch_size,
-        shuffle=False,
-        num_workers=4
-    )
-    
-    logger.info(f"Train batches: {len(train_loader)}, Val batches: {len(val_loader)}")
-    
-    # Training loop
-    best_val_loss = float('inf')
-    use_checkpoint = config.gradient_checkpointing
-    
-    for epoch in range(start_epoch, args.epochs):
-        logger.info(f"Epoch {epoch + 1}/{args.epochs}")
-        
-        train_metrics = train_epoch(
-            model, train_loader, optimizer, scheduler,
-            config, device, use_checkpoint=use_checkpoint
-        )
-        
-        logger.info(f"Train - Loss: {train_metrics['loss']:.4f}, "
-                   f"Position: {train_metrics['position_loss']:.4f}, "
-                   f"Physics: {train_metrics['physics_loss']:.4f}")
-        
-        # Validation
-        if len(val_loader) > 0:
-            val_metrics = validate(model, val_loader, config, device)
-            logger.info(f"Val - Loss: {val_metrics['loss']:.4f}, "
-                       f"Position: {val_metrics['position_loss']:.4f}, "
-                       f"Physics: {val_metrics['physics_loss']:.4f}")
-            
-            # Save best model
-            if val_metrics['loss'] < best_val_loss:
-                best_val_loss = val_metrics['loss']
-                torch.save({
-                    'epoch': epoch,
-                    'model_state': model.state_dict(),
-                    'config': config_dict,
-                    'val_loss': val_metrics['loss']
-                }, output_dir / 'best_model.pt')
-                logger.info(f"Saved best model with val_loss: {val_metrics['loss']:.4f}")
-        
-        # Regular checkpoint
-        if (epoch + 1) % 5 == 0:
-            torch.save({
-                'epoch': epoch,
-                'model_state': model.state_dict(),
-                'optimizer_state': optimizer.state_dict(),
-                'scheduler_state': scheduler.state_dict(),
-                'config': config_dict
-            }, output_dir / f'checkpoint_epoch_{epoch}.pt')
-            logger.info(f"Saved checkpoint at epoch {epoch}")
-    
-    logger.info("Training complete!")
-    
-    # Save final model
-    torch.save({
-        'epoch': args.epochs,
-        'model_state': model.state_dict(),
-        'config': config_dict
-    }, output_dir / 'final_model.pt')
+    train_ds = CursorDataset(load_trajectories(data_dir, "train"), tokenizer, context_length=ctx)
+    val_ds = CursorDataset(load_trajectories(data_dir, "val"), tokenizer, context_length=ctx)
+    if len(train_ds) == 0:
+        raise SystemExit("No usable training trajectories found")
+
+    if use_dp:
+        record, history = train_private(model, config, train_ds, val_ds, cfg, args, device, out_dir, privacy_cfg)
+    else:
+        record, history = train_non_private(model, config, train_ds, val_ds, cfg, args, device, out_dir)
+
+    save(out_dir / "final_model.pt", model, cfg, args.epochs, privacy=record)
+    (out_dir / "privacy_report.json").write_text(json.dumps({"privacy": record, "history": history}, indent=2))
+    logger.info("Done. Privacy: %s", json.dumps({k: record[k] for k in ("dp", "epsilon_spent") if k in record}))
+    return {"privacy": record, "history": history}
 
 
-if __name__ == '__main__':
-    main()
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description="Train Stage 1 Cursor Dynamics Model")
+    p.add_argument("--config", default=str(HERE / "config.yaml"))
+    p.add_argument("--data-dir", required=True)
+    p.add_argument("--output-dir", default="checkpoints")
+    p.add_argument("--epochs", type=int, default=10)
+    p.add_argument("--batch-size", type=int, default=32, help="expected batch size (DP: Poisson mean)")
+    p.add_argument("--lr", type=float, default=None)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--cpu", action="store_true")
+    p.add_argument("--no-dp", action="store_true", help="train WITHOUT differential privacy (marks checkpoints dp=false)")
+    p.add_argument("--epsilon", type=float, default=None)
+    p.add_argument("--delta", type=float, default=None)
+    p.add_argument("--max-grad-norm", type=float, default=None)
+    p.add_argument("--noise-multiplier", type=float, default=None, help="override calibration (epsilon then follows from it)")
+    return p.parse_args(argv)
+
+
+if __name__ == "__main__":
+    run_training(parse_args())

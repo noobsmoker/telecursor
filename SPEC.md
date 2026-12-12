@@ -172,7 +172,7 @@ telecursor/
 
 | Threat | Mitigation |
 |--------|------------|
-| Membership inference | DP-SGD training (target ε ≤ 3.0; trainer implemented, not yet applied to a released model) |
+| Membership inference | DP-SGD training (target ε ≤ 3.0; Stage 1 training wired in and tested on synthetic data; Stage 2/3 and real-data runs pending) |
 | Attribute inference | Per-user gradient clipping |
 | Reconstruction | Local DP noise + k-anonymity |
 | Linkage | k-anonymity in release (k≥5) |

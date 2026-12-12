@@ -55,15 +55,32 @@ project. The formal guarantees below apply to **model training**, not to the raw
 - Training stops with `PrivacyBudgetExceeded` before the target epsilon would be exceeded.
 - A test shows one adversarial example cannot move an update by more than the clipping bound.
 
+**Wired into Stage 1 training** (`models/stage1_cursor_dynamics/train.py`). DP is on by default
+(`privacy.enable_dp` in `config.yaml`):
+
+```
+python models/stage1_cursor_dynamics/train.py --data-dir DATA --epochs 10 --batch-size 256     --epsilon 3.0 --delta 1e-5
+```
+
+- Batches are Poisson-sampled, and the noise multiplier is calibrated so the planned number of steps
+  lands on the target epsilon (an end-to-end test checks it spends 90-100% of the budget, never more).
+- Training stops with a warning if the budget would be exceeded.
+- `privacy_report.json` and every checkpoint (`checkpoint["privacy"]`) record the epsilon actually spent,
+  delta, sigma, clip norm, sample rate, steps and dataset size. A model trained with `--no-dp` is marked
+  `dp: false`.
+
 Conditions the reported epsilon depends on:
 
-1. Batches must be drawn by Poisson sampling (`poisson_batch_indices`). Shuffled fixed-size batches are
-   not covered by the analysis.
-2. The privacy unit is one **training row**. If a person contributes many trajectories, the guarantee is
-   per trajectory, not per person, unless data is clipped and sampled per person.
-3. The Stage 1 model is not yet wired to this trainer; `models/*/train.py` does not use DP-SGD yet.
-   **Not implemented**: a differentially private Stage 1 training run, so no released model currently
-   carries a formal guarantee.
+1. The privacy unit is one **trajectory**. If a person contributes many trajectories, the guarantee is
+   per trajectory, not per person, unless data is grouped and clipped per person.
+2. Validation loss is used to choose the "best" checkpoint. That spends privacy on the validation data and
+   is not accounted for; keep the validation set separate and treat it as public-risk data.
+3. Per-example gradients are memory-hungry. `privacy.physical_batch_size` trades memory for speed and has
+   no effect on privacy; the full 12-layer, 768-wide model needs a large GPU or a smaller `physical_batch_size`.
+4. Stage 2 and Stage 3 training scripts do not use DP-SGD yet. **Not implemented.**
+5. **No model has been trained on real collected data yet.** The pipeline is verified on tiny synthetic
+   data only; do not describe any released model as differentially private until a run on real data
+   has produced a `privacy_report.json`.
 
 An earlier version of this repository contained a DP-SGD implementation that clipped whole-batch
 gradients, stepped in the wrong direction and reported an epsilon capped at the target. It provided no
@@ -94,7 +111,7 @@ It cannot delete data that has already been uploaded (see above).
 | Reading exact coordinates from an upload | Per-coordinate noise; kinematics derived from noisy positions | Low-noise default; aggregate shape is preserved |
 | Re-identifying a person from movement style | None beyond noise | **High for a determined attacker**; treat data as pseudonymous |
 | Leaking page content or typed text | Not collected; selectors and text dropped in the browser | Domain and path still reveal browsing context |
-| Membership inference against a trained model | DP-SGD trainer and accountant (not yet applied to a released model) | Unmitigated until a DP training run exists |
+| Membership inference against a trained model | Stage 1: DP-SGD with a verified accountant and recorded budget | Stage 2/3 are not DP yet; per-trajectory (not per-person) unit; no model trained on real data yet |
 | Someone downloading or deleting the dataset | Admin token, fail-closed | Token handling is the operator's responsibility |
 | Malicious clients poisoning the dataset | Bot detector, validation, rate limit | Detector is heuristic |
 

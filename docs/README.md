@@ -119,7 +119,7 @@ Open the extension, grant consent, and start browsing. Your cursor data contribu
 | Layer | Protection |
 |-------|------------|
 | **Client-side** | Per-coordinate Laplace noise (obfuscation), data minimisation |
-| **Training** | DP-SGD trainer + verified RDP accountant (not yet applied to a released model) |
+| **Training** | DP-SGD (Stage 1 wired in, on by default) with a verified RDP accountant; no model trained on real data yet |
 | **Storage** | Admin-token access control, hard delete; encryption at rest and retention purge not yet implemented |
 | **User control** | Granular consent, data export, deletion |
 

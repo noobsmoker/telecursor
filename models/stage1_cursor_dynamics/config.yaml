@@ -93,11 +93,13 @@ data:
     deduplication: "perceptual_hash"
 
 privacy:
+  # DP-SGD is ON by default. Disable only with --no-dp (the checkpoint is then marked non-private).
   enable_dp: true
-  epsilon: 3.0
-  delta: 1e-5
-  max_grad_norm: 1.0
-  noise_multiplier: 1.1
+  epsilon: 3.0            # target budget over the whole run
+  delta: 1.0e-5
+  max_grad_norm: 1.0      # per-example clipping norm C
+  noise_multiplier: null  # null = calibrate sigma so the planned steps land exactly on epsilon
+  physical_batch_size: 8  # memory knob for per-example gradients; no effect on privacy
 
 logging:
   backend: "wandb"
