@@ -529,7 +529,8 @@ class CursorDataset(Dataset):
     """
     
     def __init__(self, trajectories, tokenizer, context_length=2048):
-        self.trajectories = trajectories
+        # Drop trajectories too short to learn from (previously handled by unbounded recursion)
+        self.trajectories = [t for t in trajectories if len(t.get('samples', [])) >= 10]
         self.tokenizer = tokenizer
         self.context_length = context_length
         
@@ -541,10 +542,6 @@ class CursorDataset(Dataset):
         
         # Extract samples
         samples = trajectory.get('samples', [])
-        
-        if len(samples) < 10:
-            # Skip very short trajectories
-            return self.__getitem__((idx + 1) % len(self))
         
         # Tokenize
         tokens = self.tokenizer.batch_tokenize(samples)

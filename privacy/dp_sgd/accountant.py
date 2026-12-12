@@ -93,3 +93,25 @@ class RDPAccountant:
 
     def load_state_dict(self, state: Dict) -> None:
         self.delta, self.orders, self.rdp, self.steps = state["delta"], list(state["orders"]), list(state["rdp"]), state["steps"]
+
+
+def get_noise_multiplier(target_epsilon: float, delta: float, sample_rate: float, steps: int,
+                         orders: Optional[Iterable[int]] = None, tolerance: float = 1e-3) -> float:
+    """Smallest noise multiplier (to `tolerance`) whose `steps` DP-SGD steps stay within target_epsilon."""
+    def eps_for(sigma: float) -> float:
+        acc = RDPAccountant(delta, orders)
+        acc.step(sigma, sample_rate, steps)
+        return acc.get_epsilon()
+
+    lo, hi = 0.3, 64.0
+    if eps_for(hi) > target_epsilon:
+        raise ValueError(
+            f"epsilon={target_epsilon} is unreachable in {steps} steps at sample rate {sample_rate:.4g}; "
+            "lower the number of steps or the sample rate, or raise epsilon")
+    while hi - lo > tolerance:
+        mid = (lo + hi) / 2
+        if eps_for(mid) > target_epsilon:
+            lo = mid
+        else:
+            hi = mid
+    return hi

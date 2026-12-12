@@ -137,7 +137,7 @@ python train.py --data-dir /path/to/trajectories --config config.yaml
 
 ## Privacy Architecture
 
-Laplace noise is added to every coordinate in the browser before upload; selectors, text and exact geometry are dropped. This is obfuscation, not an end-to-end differential-privacy guarantee for a trajectory. Formal guarantees apply to DP-SGD model training only (trainer implemented, not yet applied to a released model). [docs/PRIVACY.md](docs/PRIVACY.md) lists what is implemented, partial, and not implemented.
+Laplace noise is added to every coordinate in the browser before upload; selectors, text and exact geometry are dropped. This is obfuscation, not an end-to-end differential-privacy guarantee for a trajectory. Formal guarantees apply to DP-SGD model training only (Stage 1 training uses it by default; Stage 2/3 and real-data runs are pending). [docs/PRIVACY.md](docs/PRIVACY.md) lists what is implemented, partial, and not implemented.
 
 ## Contributing
 
