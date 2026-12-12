@@ -187,6 +187,64 @@ class ConsentManager {
   }
 }
 
+const GLOW_CSS = `
+  :host { all: initial; }
+  .wrap { position: fixed; left: 0; top: 0; width: 0; height: 0; z-index: 2147483647;
+          pointer-events: none; will-change: transform; opacity: 0; transition: opacity .2s; }
+  .wrap.on { opacity: 1; }
+  .halo { position: absolute; left: -38px; top: -38px; width: 76px; height: 76px; border-radius: 50%;
+          background: radial-gradient(circle, rgba(93,202,165,.38) 0%, rgba(93,202,165,0) 70%);
+          animation: breathe 3s ease-in-out infinite; }
+  .chip { position: absolute; left: 20px; top: 20px; display: flex; align-items: center; gap: 6px;
+          padding: 3px 10px 3px 8px; border-radius: 11px; white-space: nowrap;
+          font: 500 11px/16px system-ui, sans-serif; color: #9FE1CB;
+          background: rgba(11,13,17,.85); border: .8px solid rgba(93,202,165,.6); }
+  .wrap.flipx .chip { left: auto; right: 20px; }
+  .wrap.flipy .chip { top: auto; bottom: 20px; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #5DCAA5; animation: breathe 3s ease-in-out infinite; }
+  @keyframes breathe { 0%,100% { opacity: .55 } 50% { opacity: 1 } }
+  @media (prefers-reduced-motion: reduce) { .halo, .dot { animation: none; } .wrap { transition: none; } }
+`;
+
+class CursorGlow {
+  constructor(label = 'Telecursor on') {
+    this.label = label;
+    this.host = null; this.wrap = null; this.raf = 0; this.x = 0; this.y = 0;
+    this.onMove = (e) => {
+      this.x = e.clientX; this.y = e.clientY;
+      if (!this.raf) this.raf = requestAnimationFrame(() => this.paint());
+    };
+  }
+  mount() {
+    if (this.host || typeof document === 'undefined') return;
+    this.host = document.createElement('div');
+    this.host.setAttribute('data-telecursor-indicator', '');
+    const root = this.host.attachShadow({ mode: 'closed' });
+    root.innerHTML = `<style>${GLOW_CSS}</style><div class="wrap"><div class="halo"></div>` +
+      `<div class="chip"><span class="dot"></span><span class="txt"></span></div></div>`;
+    root.querySelector('.txt').textContent = this.label;
+    this.wrap = root.querySelector('.wrap');
+    (document.documentElement).appendChild(this.host);
+    document.addEventListener('mousemove', this.onMove, { passive: true, capture: true });
+  }
+  paint() {
+    this.raf = 0;
+    if (!this.wrap) return;
+    this.wrap.style.transform = `translate(${this.x}px, ${this.y}px)`;
+    // keep the chip on screen near the right/bottom edges
+    this.wrap.classList.toggle('flipx', this.x > window.innerWidth - 150);
+    this.wrap.classList.toggle('flipy', this.y > window.innerHeight - 50);
+    this.wrap.classList.add('on');
+  }
+  unmount() {
+    document.removeEventListener('mousemove', this.onMove, { capture: true });
+    if (this.raf) cancelAnimationFrame(this.raf);
+    this.raf = 0;
+    if (this.host) this.host.remove();
+    this.host = null; this.wrap = null;
+  }
+}
+
 class CursorTracker {
   constructor(config = {}) {
     this.config = {
@@ -207,7 +265,6 @@ class CursorTracker {
     this.lastSampleWall = 0;
     this.isTracking = false;
     this.sessionId = this.generateUUID();
-    this.glowStyleId = 'telecursor-glow-style';
     
     // Circular buffer for O(1) velocity
     
@@ -265,73 +322,18 @@ class CursorTracker {
   }
   
   /**
-   * Add CSS-based glow effect to cursor
+   * Visible "recording" indicator: soft teal halo around the pointer plus a small status chip.
+   * Lives in a closed shadow root (page CSS/JS can't restyle or read it), ignores pointer events,
+   * moves via transform on requestAnimationFrame, and honours prefers-reduced-motion.
    */
   addCursorGlow() {
-    // Remove existing glow if any
     this.removeCursorGlow();
-    
-    // Create style element for cursor glow
-    const style = document.createElement('style');
-    style.id = this.glowStyleId;
-    style.textContent = `
-      .telecursor-glow {
-        position: fixed !important;
-        pointer-events: none !important;
-        width: 24px !important;
-        height: 24px !important;
-        border-radius: 50% !important;
-        background: radial-gradient(circle, rgba(0, 123, 255, 0.3) 0%, rgba(0, 123, 255, 0) 70%) !important;
-        border: 2px solid rgba(0, 123, 255, 0.6) !important;
-        z-index: 999999 !important;
-        transform: translate(-50%, -50%) !important;
-      }
-    `;
-    document.head.appendChild(style);
-    
-    // Create glow element
-    const glow = document.createElement('div');
-    glow.className = 'telecursor-glow';
-    glow.id = 'telecursor-glow';
-    document.body.appendChild(glow);
-    
-    // Update glow position on mousemove
-    const updateGlowPosition = (event) => {
-      if (!this.isTracking) return;
-      glow.style.left = `${event.clientX}px`;
-      glow.style.top = `${event.clientY}px`;
-    };
-    
-    // Store reference to update function for cleanup
-    this.glowUpdateFunction = updateGlowPosition;
-    document.addEventListener('mousemove', updateGlowPosition, { passive: true });
+    this.glow = new CursorGlow();
+    this.glow.mount();
   }
-  
-  /**
-   * Remove cursor glow effect
-   */
+
   removeCursorGlow() {
-    // Remove style element
-    const style = document.getElementById(this.glowStyleId);
-    if (style) {
-      style.remove();
-    }
-    
-    // Remove glow element
-    const glow = document.getElementById('telecursor-glow');
-    if (glow) {
-      glow.remove();
-    }
-    
-    // Remove mousemove listener for glow update
-    if (this.glowUpdateFunction) {
-      document.removeEventListener('mousemove', this.glowUpdateFunction);
-      this.glowUpdateFunction = null;
-    }
-    
-    // Reset cursor
-    document.documentElement.style.cursor = '';
-    document.body.style.cursor = '';
+    if (this.glow) { this.glow.unmount(); this.glow = null; }
   }
 
   /**
@@ -802,5 +804,5 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { CursorTracker, CircularVelocityBuffer, LocalPrivacyFilter, ConsentManager, categorizeElement, deriveKinematics };
+  module.exports = { CursorGlow, CursorTracker, CircularVelocityBuffer, LocalPrivacyFilter, ConsentManager, categorizeElement, deriveKinematics };
 }
