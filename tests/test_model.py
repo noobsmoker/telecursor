@@ -23,6 +23,13 @@ class TestCursorConfig:
         assert config.gradient_checkpointing == True
 
 
+def make_tokens(config, batch, seq):
+    """Random but valid token tensor [batch, seq, 11] matching the model's column layout."""
+    cols = [config.position_bins, config.position_bins, config.velocity_bins, config.velocity_bins,
+            2, 2, config.acceleration_bins, config.acceleration_bins, 2, 2, 8]
+    return torch.stack([torch.randint(0, n, (batch, seq)) for n in cols], dim=-1)
+
+
 class TestCursorTokenizer:
     """Test tokenization"""
     
@@ -73,14 +80,23 @@ class TestRoPE:
         
         assert output.shape == (batch_size, num_heads, seq_len, head_dim)
     
-    def test_rope_invariance(self):
-        """Test that RoPE is idempotent when applied twice to same input"""
-        x = torch.randn(1, 2, 16, 32)
-        
-        # RoPE should be applied once during forward, not be idempotent
-        # This test just ensures it runs without error
-        output = self.rope(x, 16)
-        assert output.shape == x.shape
+    def test_rope_preserves_norm(self):
+        """A rotation must not change vector length."""
+        x = torch.randn(1, 2, 16, 64)
+        out = self.rope(x, 16)
+        assert torch.allclose(x.norm(dim=-1), out.norm(dim=-1), atol=1e-4)
+
+    def test_rope_is_relative(self):
+        """q.k after RoPE depends only on the position offset, not absolute positions."""
+        q = torch.randn(64)
+        k = torch.randn(64)
+        seq = 20
+        qs = q.expand(1, 1, seq, 64).contiguous()
+        ks = k.expand(1, 1, seq, 64).contiguous()
+        rq, rk = self.rope(qs, seq)[0, 0], self.rope(ks, seq)[0, 0]
+        d1 = rq[3] @ rk[1]    # offset 2
+        d2 = rq[15] @ rk[13]  # offset 2
+        assert torch.allclose(d1, d2, atol=1e-3)
 
 
 class TestSwiGLU:
@@ -100,7 +116,7 @@ class TestSwiGLU:
         assert output.shape == (batch_size, seq_len, dim)
     
     def test_non_zero_output(self):
-        x = torch.randn(2, 8, 64)
+        x = torch.randn(2, 8, 128)
         output = self.swiglu(x)
         
         # SwiGLU should not produce all zeros
@@ -189,7 +205,7 @@ class TestCursorDynamicsModel:
         seq_len = 16
         
         # Input: [batch, seq, 11] token IDs
-        tokens = torch.randint(0, 100, (batch_size, seq_len, 11))
+        tokens = make_tokens(self.config, batch_size, seq_len)
         
         outputs = self.model(tokens, use_checkpoint=False)
         
@@ -198,29 +214,28 @@ class TestCursorDynamicsModel:
         assert outputs['physics_pred'].shape == (batch_size, seq_len, 4)
     
     def test_gradient_checkpointing(self):
-        """Test that gradient checkpointing runs without error"""
-        batch_size = 2
-        seq_len = 8
-        
-        tokens = torch.randint(0, 100, (batch_size, seq_len, 11))
-        
-        # Forward with checkpointing
-        outputs = self.model(tokens, use_checkpoint=True)
-        
-        # Backward pass
-        loss = outputs['x_logits'].sum()
-        loss.backward()
-        
-        # Check gradients exist
-        for name, param in self.model.named_parameters():
-            if param.requires_grad:
-                assert param.grad is not None or not torch.isnan(param.grad).any()
-    
+        """Checkpointed and plain backward passes must give the same gradients."""
+        config = CursorConfig(d_model=64, n_layers=2, n_heads=2, max_seq_len=32, dropout=0.0)
+        tokens = make_tokens(config, 2, 8)
+
+        def grads(use_checkpoint):
+            torch.manual_seed(0)
+            model = CursorDynamicsModel(config)
+            model.train()
+            out = model(tokens, use_checkpoint=use_checkpoint)
+            out['x_logits'].sum().backward()
+            return {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+
+        plain, ckpt = grads(False), grads(True)
+        assert plain.keys() == ckpt.keys() and len(plain) > 0
+        for name in plain:
+            assert torch.allclose(plain[name], ckpt[name], atol=1e-4), name
+
     def test_compute_loss(self):
         batch_size = 2
         seq_len = 8
         
-        tokens = torch.randint(0, 100, (batch_size, seq_len, 11))
+        tokens = make_tokens(self.config, batch_size, seq_len)
         
         outputs = self.model(tokens, use_checkpoint=False)
         loss_dict = self.model.compute_loss(outputs, tokens, self.config)
@@ -247,7 +262,7 @@ class TestModelGeneration:
     
     def test_generate(self):
         # Seed with small trajectory
-        seed = torch.randint(0, 32, (1, 4, 11))
+        seed = make_tokens(self.config, 1, 4)
         
         with torch.no_grad():
             generated = self.model.generate(seed, max_length=8, temperature=1.0)

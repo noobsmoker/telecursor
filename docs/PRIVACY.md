@@ -1,85 +1,103 @@
-# Privacy Architecture
+# Privacy
 
-## Threat Model
+This document says what TeleCursor protects, what it does not, and what is only planned.
+Every claim is tagged:
 
-| Threat | Mitigation | Verification |
-|--------|-----------|--------------|
-| Membership inference | DP-SGD training, ε ≤ 3.0 | Privacy accountant |
-| Attribute inference | Per-user gradient clipping | Gradient norm monitoring |
-| Reconstruction | Local Laplace noise + server aggregation | Sensitivity analysis |
-| Linkage attack | k-anonymity (k=5), coarse timestamps | k-anonymity verification |
-| Timing correlation | Event-level differential privacy | Interval obfuscation |
+- **Implemented**: in the code and covered by a test or the end-to-end smoke test.
+- **Partial**: exists but with a stated limit.
+- **Not implemented**: a goal, not a property of the system today.
 
-## Local Differential Privacy
+## What the extension collects
 
-Applied in browser extension before any network transmission.
+Only after you opt in on the settings page, and only on a tab where you switch tracking on:
 
-### Parameters
+| Collected | Form in the uploaded data |
+|-----------|---------------------------|
+| Cursor position over time | Independent Laplace noise on every x and y (scale about 0.67 px by default) |
+| Velocity and acceleration | Recomputed from the *noisy* positions, so they reveal nothing the noisy path does not |
+| Clicks, scrolls, hovers | Time, noisy position, and the element's tag, role and coarse category (button, link, input, ...) |
+| Element geometry | Rounded to a 50 px grid |
+| Page | Domain and path (the server stores a coarse domain category and a hash of the path) |
+| Viewport and device type | As is |
 
-| Parameter | Default | Strict | Minimal |
-|-----------|---------|--------|---------|
-| ε (epsilon) | 3.0 | 1.0 | 8.0 |
-| δ (delta) | 10⁻⁵ | 10⁻⁶ | 10⁻⁵ |
-| Position noise | ±4px | ±2px | ±8px |
-| Velocity noise | ±20px/s | ±10px/s | ±40px/s |
+Never collected: typed text, form values, page text, CSS selectors, element ids or classes, full URLs,
+or anything from tabs where tracking is off. Raw (un-noised) coordinates stay in page memory and are
+discarded when the session ends. **Implemented**, tested in `tests/extension.test.js` and
+`scripts/e2e_smoke.js`.
 
-### Mechanisms
+## What the noise does and does not guarantee
 
-**Numeric attributes** (position, velocity, acceleration): Laplace mechanism
+**Partial.** The extension adds independent noise to each coordinate. That hides exact pixel positions.
+It is **not** an end-to-end differential-privacy guarantee for a trajectory:
 
-```
-noise ~ Laplace(0, sensitivity/ε)
-```
+- Per-coordinate noise composes. A session of n points and m events releases 2(n+m) noisy
+  coordinates, so the formal bound over the whole session is at most `epsilon x 2(n+m)` by basic
+  composition. Each upload reports this as `epsilon_session_bound` and labels itself
+  `guarantee: "per_coordinate_only"`, `local_dp_applied: false`.
+- The default noise (sensitivity 2 px, epsilon 3) only protects against differences of about 2 px. It does
+  not make a different path, or a different person's habits, indistinguishable.
+- Movement patterns (speed, rhythm, pauses) are the research signal and are also a behavioural
+  fingerprint. Noise at this scale does not remove that. Treat uploaded trajectories as pseudonymous
+  behavioural data, not as anonymous data.
 
-**Categorical attributes** (button state): Randomized response
+Making a whole trajectory differentially private at meaningful utility is an open problem for this
+project. The formal guarantees below apply to **model training**, not to the raw uploads.
 
-```
-P(report true value) = e^ε / (e^ε + |domain| - 1)
-```
+## Model training: DP-SGD
 
-## Server-Side Protections
+**Implemented** in `privacy/dp_sgd/`:
 
-### Input Validation
+- Per-example gradient clipping (norm C) with Gaussian noise `sigma * C` added to the summed gradients,
+  using `torch.func` per-example gradients.
+- A Rényi-DP accountant for the sampled Gaussian mechanism (Mironov et al. 2019) with the Balle et al.
+  2020 conversion. It matches Opacus's reference implementation (epsilon 2.5970 for q = 256/60000,
+  sigma = 1.1, 60 epochs, delta = 1e-5; see `tests/test_dp_sgd.py`).
+- Training stops with `PrivacyBudgetExceeded` before the target epsilon would be exceeded.
+- A test shows one adversarial example cannot move an update by more than the clipping bound.
 
-- Trajectory length: 10-10,000 samples
-- Duration: 5s-10min
-- Velocity clamping: 0-5000 px/s
-- Rejection of impossible physics (jerk > 100,000 px/s³)
+Conditions the reported epsilon depends on:
 
-### Storage
+1. Batches must be drawn by Poisson sampling (`poisson_batch_indices`). Shuffled fixed-size batches are
+   not covered by the analysis.
+2. The privacy unit is one **training row**. If a person contributes many trajectories, the guarantee is
+   per trajectory, not per person, unless data is clipped and sampled per person.
+3. The Stage 1 model is not yet wired to this trainer; `models/*/train.py` does not use DP-SGD yet.
+   **Not implemented**: a differentially private Stage 1 training run, so no released model currently
+   carries a formal guarantee.
 
-- Encryption at rest: AES-256-GCM
-- Key rotation: 90 days
-- Access logging: All queries logged, 1-year retention
+An earlier version of this repository contained a DP-SGD implementation that clipped whole-batch
+gradients, stepped in the wrong direction and reported an epsilon capped at the target. It provided no
+guarantee and has been replaced.
 
-### Aggregation
+## Server
 
-Public dataset releases meet:
-- k-anonymity: k ≥ 5
-- ℓ-diversity: ℓ ≥ 2 for sensitive attributes
-- t-closeness: t ≤ 0.2 for numerical distributions
+| Property | Status |
+|----------|--------|
+| Ingestion requires `anonymization.user_consent` and rejects batches without it (HTTP 422) | **Implemented** |
+| Input validation, body size limit, rate limiting, 100 trajectories per batch | **Implemented** |
+| Reading or deleting stored trajectories requires `TELECURSOR_ADMIN_TOKEN`; the endpoints are disabled (503) if it is unset | **Implemented** |
+| Delete removes samples, events and the trajectory row | **Implemented** |
+| Per-session random id; no account, cookie or stable device id is sent | **Implemented** |
+| Retention: trajectories older than 90 days are deleted by a database trigger | **Partial**: the purge only runs when a new trajectory is inserted, so an idle server keeps old rows until the next upload |
+| Encryption at rest | **Not implemented** (use disk or volume encryption in deployment) |
+| Key rotation, access-log retention policy | **Not implemented** |
+| k-anonymity / l-diversity / t-closeness on released datasets | **Partial**: `privacy/audit/report.py` can verify k-anonymity, but it is not applied automatically to any release |
+| Contributors can ask for deletion of data they already uploaded | **Not implemented**: sessions are unlinkable by design, so there is no way to find "my" data after upload. Until a deletion-receipt scheme exists, tell users that uploads cannot be recalled. |
 
-## User Rights
+Withdrawing consent in the extension stops collection and deletes anything still queued on the device.
+It cannot delete data that has already been uploaded (see above).
 
-| Right | Implementation |
-|-------|---------------|
-| Access | Export all raw data (JSON download) |
-| Deletion | Immediate removal, 30-day backup purge |
-| Portability | Standard JSON format |
-| Rectification | Not applicable (raw behavioral data) |
-| Restriction | Pause collection without deletion |
-| Objection | Opt-out of research aggregation |
+## Threat model
 
-## Verification
+| Threat | Current mitigation | Residual risk |
+|--------|--------------------|---------------|
+| Reading exact coordinates from an upload | Per-coordinate noise; kinematics derived from noisy positions | Low-noise default; aggregate shape is preserved |
+| Re-identifying a person from movement style | None beyond noise | **High for a determined attacker**; treat data as pseudonymous |
+| Leaking page content or typed text | Not collected; selectors and text dropped in the browser | Domain and path still reveal browsing context |
+| Membership inference against a trained model | DP-SGD trainer and accountant (not yet applied to a released model) | Unmitigated until a DP training run exists |
+| Someone downloading or deleting the dataset | Admin token, fail-closed | Token handling is the operator's responsibility |
+| Malicious clients poisoning the dataset | Bot detector, validation, rate limit | Detector is heuristic |
 
-Privacy guarantees are verified through:
+## Reporting
 
-1. **Unit tests**: Differential privacy mechanisms (statistical tests on noise distribution)
-2. **Integration tests**: End-to-end privacy pipeline
-3. **External audit**: Annual third-party privacy audit
-4. **Open verification**: All privacy code open source, reproducible analysis
-
-## Contact
-
-Privacy questions: privacy@telecursor.ai 
-Security issues: security@telecursor.ai (PGP key available)
+Report privacy or security issues through GitHub Security Advisories on this repository.

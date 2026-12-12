@@ -5,10 +5,12 @@ Updated with RoPE, SwiGLU, causal masking, and gradient checkpointing
 O-009: FlashAttention support for 40% training cost reduction
 """
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
+from torch.utils.data import Dataset
 import math
 from dataclasses import dataclass
 from typing import Optional
@@ -69,13 +71,14 @@ class RoPE(nn.Module):
         x: [batch, heads, seq, dim]
         """
         t = torch.arange(seq_len, device=x.device).type_as(self.inv_freq)
-        freqs = torch.einsum('i,j->ij', t, self.inv_freq)
-        emb = torch.cat([freqs, freqs], dim=-1)  # [seq, dim]
-        
-        cos_emb = emb.cos()[None, :, None, :]  # [1, seq, 1, dim]
-        sin_emb = emb.sin()[None, :, None, :]  # [1, seq, 1, dim]
-        
-        # Apply rotation
+        freqs = torch.einsum('i,j->ij', t, self.inv_freq)          # [seq, dim/2]
+        # Interleaved layout: each (x[2i], x[2i+1]) pair shares one angle
+        emb = freqs.repeat_interleave(2, dim=-1)                    # [seq, dim]
+
+        cos_emb = emb.cos()[None, None, :, :]  # [1, 1, seq, dim]
+        sin_emb = emb.sin()[None, None, :, :]  # [1, 1, seq, dim]
+
+        # Rotate each pair by its angle
         x1, x2 = x[..., ::2], x[..., 1::2]
         rotated = torch.stack([-x2, x1], dim=-1).flatten(-2)
         return x * cos_emb + rotated * sin_emb
@@ -245,7 +248,8 @@ class CursorTokenizer:
     
     def _digitize(self, value, bins):
         """Map continuous value to bin index"""
-        return np.digitize(value, bins) - 1
+        # Clip so values below the first edge (e.g. 0) or above the last stay in range
+        return int(np.clip(np.digitize(value, bins) - 1, 0, len(bins) - 2))
     
     def tokenize(self, sample):
         """
@@ -321,13 +325,15 @@ class CursorDynamicsModel(nn.Module):
         self.ax_embed = nn.Embedding(config.acceleration_bins, config.d_model // 8)
         self.ay_embed = nn.Embedding(config.acceleration_bins, config.d_model // 8)
         self.button_embed = nn.Embedding(8, config.d_model // 8)
+        self.sign_embed = nn.Embedding(2, config.d_model // 8)
         
-        # Combined embedding dimension
+        # Model width; the 7 concatenated embeddings are (7 * d_model//8) wide
         embed_dim = config.d_model
+        concat_dim = 7 * (config.d_model // 8)
         
         # Input projection
-        self.input_proj = nn.Linear(embed_dim, embed_dim)
-        self.input_norm = nn.LayerNorm(embed_dim)
+        self.input_norm = nn.LayerNorm(concat_dim)
+        self.input_proj = nn.Linear(concat_dim, embed_dim)
         
         # Transformer blocks with SwiGLU and causal attention
         self.blocks = nn.ModuleList([
@@ -392,10 +398,11 @@ class CursorDynamicsModel(nn.Module):
         # Embed each dimension
         x_emb = self.x_embed(x_tokens)
         y_emb = self.y_embed(y_tokens)
-        vx_emb = self.vx_embed(vx_tokens)
-        vy_emb = self.vy_embed(vy_tokens)
-        ax_emb = self.ax_embed(ax_tokens)
-        ay_emb = self.ay_embed(ax_tokens)  # Note: using ax for both ax/ay embeddings
+        # Magnitude embedding + sign embedding, so direction of motion is not lost
+        vx_emb = self.vx_embed(vx_tokens) + self.sign_embed(vx_signs)
+        vy_emb = self.vy_embed(vy_tokens) + self.sign_embed(vy_signs)
+        ax_emb = self.ax_embed(ax_tokens) + self.sign_embed(ax_signs)
+        ay_emb = self.ay_embed(ay_tokens) + self.sign_embed(ay_signs)
         button_emb = self.button_embed(button_tokens)
         
         # Combine embeddings
@@ -413,10 +420,10 @@ class CursorDynamicsModel(nn.Module):
             if use_checkpoint and self.training:
                 # Gradient checkpointing for memory efficiency
                 hidden = hidden + checkpoint(
-                    block['attn'], block['norm1'](hidden)
+                    block['attn'], block['norm1'](hidden), use_reentrant=False
                 )
                 hidden = hidden + checkpoint(
-                    block['mlp'], block['norm2'](hidden)
+                    block['mlp'], block['norm2'](hidden), use_reentrant=False
                 )
             else:
                 hidden = hidden + block['attn'](block['norm1'](hidden))
@@ -502,8 +509,11 @@ class CursorDynamicsModel(nn.Module):
                 x_next = torch.multinomial(x_probs, 1)
                 y_next = torch.multinomial(y_probs, 1)
                 
-                # Build next token (simplified)
-                next_token = torch.cat([x_next, y_next], dim=-1)
+                # Build the next full token row: sampled x/y, other fields carried over
+                # from the previous step (velocity/acceleration are not re-estimated here).
+                next_token = generated[:, -1].clone()
+                next_token[:, 0] = x_next.squeeze(-1)
+                next_token[:, 1] = y_next.squeeze(-1)
                 generated = torch.cat([generated, next_token.unsqueeze(1)], dim=1)
                 
                 if generated.size(1) >= self.config.max_seq_len:

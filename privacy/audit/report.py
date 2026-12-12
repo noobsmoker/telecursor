@@ -377,7 +377,7 @@ class KAnonymityVerifier:
         if not passed:
             small_groups = [(k, len(g)) for k, g in groups.items() if len(g) < self.k]
             details['violations'] = [
-                f"{k}: {len(g)} < {self.k}" for k, g in small_groups[:5]
+                f"{k}: {size} < {self.k}" for k, size in small_groups[:5]
             ]
         
         return passed, details

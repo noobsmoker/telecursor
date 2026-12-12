@@ -111,7 +111,11 @@ class LocalPrivacyFilter {
       tag: snapshot.tag,
       role: snapshot.role,
       semantic_category: categorizeElement(snapshot.tag, snapshot.role),
-      bounding_box: snapshot.bounding_box,
+      // Coarsened to a 50px grid: exact element geometry would pin down where the cursor was.
+      bounding_box: snapshot.bounding_box && {
+        x: Math.round(snapshot.bounding_box.x / 50) * 50, y: Math.round(snapshot.bounding_box.y / 50) * 50,
+        w: Math.round(snapshot.bounding_box.w / 50) * 50, h: Math.round(snapshot.bounding_box.h / 50) * 50
+      },
       visual_features: {
         font_size: snapshot.visual_features.font_size,
         font_weight: snapshot.visual_features.font_weight,
@@ -119,6 +123,24 @@ class LocalPrivacyFilter {
       }
     };
   }
+}
+
+/**
+ * Fill vx, vy, ax, ay (px/s, px/s^2) by finite differences over already-noised positions.
+ * Mutates and returns `samples`. Velocity is clamped to a human limit.
+ */
+function deriveKinematics(samples, maxVelocity = 5000) {
+  const clamp = (v) => Math.max(-maxVelocity, Math.min(maxVelocity, v));
+  for (let i = 0; i < samples.length; i++) {
+    const prev = samples[i - 1];
+    const cur = samples[i];
+    const dt = prev ? (cur.t - prev.t) / 1000 : 0;
+    cur.vx = dt > 0 ? Math.round(clamp((cur.x - prev.x) / dt) * 100) / 100 : 0;
+    cur.vy = dt > 0 ? Math.round(clamp((cur.y - prev.y) / dt) * 100) / 100 : 0;
+    cur.ax = dt > 0 && i > 1 ? Math.round(((cur.vx - prev.vx) / dt) * 100) / 100 : 0;
+    cur.ay = dt > 0 && i > 1 ? Math.round(((cur.vy - prev.vy) / dt) * 100) / 100 : 0;
+  }
+  return samples;
 }
 
 function categorizeElement(tag, role) {
@@ -188,8 +210,6 @@ class CursorTracker {
     this.glowStyleId = 'telecursor-glow-style';
     
     // Circular buffer for O(1) velocity
-    this.velocityBuffer = new CircularVelocityBuffer(5);
-    this.prevVelocity = { vx: 0, vy: 0 };
     
     // Bind methods
     this.onMouseMove = this.onMouseMove.bind(this);
@@ -222,8 +242,6 @@ class CursorTracker {
     this.samples = [];
     this.interactionEvents = [];
     this.lastSample = null;
-    this.velocityBuffer.clear();
-    this.prevVelocity = { vx: 0, vy: 0 };
     this.isTracking = true;
     
     // Add cursor glow effect
@@ -367,53 +385,22 @@ class CursorTracker {
    */
   onMouseMove(event) {
     if (!this.isTracking) return;
-    
+
     const now = performance.now();
-    const minInterval = 1000 / this.config.sampleRate;
-    if (now - this.lastSampleWall < minInterval) return;
+    if (now - this.lastSampleWall < 1000 / this.config.sampleRate) return;
     this.lastSampleWall = now;
     const t = Date.now() - this.sessionStart;
-    
-    // Calculate raw velocity from position delta
-    let rawVx = 0, rawVy = 0;
-    if (this.lastSample) {
-      const dt = t - this.lastSample.t;
-      if (dt > 0) {
-        rawVx = (event.clientX - this.lastSample.x) / dt * 1000;
-        rawVy = (event.clientY - this.lastSample.y) / dt * 1000;
-      }
-    }
-    
-    // Clamp velocity to human limits
-    const maxVelocity = 5000;
-    rawVx = Math.max(-maxVelocity, Math.min(maxVelocity, rawVx));
-    rawVy = Math.max(-maxVelocity, Math.min(maxVelocity, rawVy));
-    
-    // Add to circular buffer for smoothed velocity
-    this.velocityBuffer.push(rawVx, rawVy, t);
-    const smoothed = this.velocityBuffer.getSmoothed();
-    const acceleration = this.velocityBuffer.getAcceleration(this.prevVelocity.vx, this.prevVelocity.vy);
-    
-    this.prevVelocity = { vx: smoothed.vx, vy: smoothed.vy };
-    
-    const sample = {
-      t: Math.round(t * 100) / 100,
+
+    // Raw coordinates stay in page memory only. Everything that leaves the page is
+    // produced by release(), which adds noise and derives velocity from the noisy path.
+    this.samples.push({
+      t,
       x: event.clientX,
       y: event.clientY,
-      vx: Math.round(smoothed.vx * 100) / 100,
-      vy: Math.round(smoothed.vy * 100) / 100,
-      ax: Math.round(acceleration.ax * 100) / 100,
-      ay: Math.round(acceleration.ay * 100) / 100,
       pressure: event.pressure || 1.0,
       button_state: this.getButtonState(event)
-    };
-    
-    // Apply local DP noise
-    const sanitized = this.privacyFilter.addSpatialNoise([sample])[0];
-    
-    this.samples.push(sanitized);
-    this.lastSample = sanitized;
-    
+    });
+
     if (t > this.config.maxSessionDuration) {
       const data = this.stop();
       if (data && this.onSession) this.onSession(data);
@@ -660,48 +647,76 @@ class CursorTracker {
    * Build final session data structure
    */
   buildSessionData(duration) {
-    const domain = window.location.hostname;
-    const path = window.location.pathname;
-    
-    let samples = this.samples;
-    if (this.config.subsampleRate && this.config.subsampleRate < 1) {
-      samples = this.privacyFilter.subsample(samples, this.config.subsampleRate);
-    }
-    
+    const { samples, events } = this.release();
+    const f = this.privacyFilter;
+
     return {
       trajectory_id: this.sessionId,
       timestamp: new Date(this.sessionStart).toISOString(),
       session_context: {
-        domain: domain,
-        page_path: path,
-        viewport: {
-          width: window.innerWidth,
-          height: window.innerHeight
-        },
+        domain: window.location.hostname,
+        page_path: window.location.pathname,
+        viewport: { width: window.innerWidth, height: window.innerHeight },
         device_type: this.detectDeviceType(),
         input_method: this.detectInputMethod()
       },
-      samples: samples,
-      interaction_events: this.interactionEvents,
-      task: {
-        stated_goal: null,
-        inferred_intent: null,
-        completion_status: null
-      },
+      samples,
+      interaction_events: events,
+      task: { stated_goal: null, inferred_intent: null, completion_status: null },
       anonymization: {
         user_consent: this.consentManager.hasConsent(),
         personal_data_scrubbed: true,
-        local_dp_applied: true,
-        epsilon: this.privacyFilter.epsilon,
-        // Noise is independent per sample, so by basic composition the guarantee for the
-        // whole trajectory degrades to at most epsilon * n_samples. Reported so that
-        // researchers can account for it instead of assuming epsilon is end-to-end.
-        epsilon_per_sample: this.privacyFilter.epsilon,
-        epsilon_session_bound: Math.round(this.privacyFilter.epsilon * samples.length * 100) / 100,
-        noise_mechanism: 'laplace_per_sample_xy',
-        hash_id: this.privacyFilter.hashUser()
+        // Honest labelling: independent per-coordinate Laplace noise is obfuscation, not an
+        // end-to-end differential-privacy guarantee for a trajectory (see docs/PRIVACY.md).
+        local_dp_applied: false,
+        noise_mechanism: 'laplace_per_coordinate',
+        guarantee: 'per_coordinate_only',
+        noise_scale_px: Math.round(f.sensitivity / f.epsilon * 1000) / 1000,
+        epsilon: f.epsilon,
+        epsilon_per_sample: f.epsilon,
+        // Basic composition over the 2 released coordinates of every point and event:
+        epsilon_session_bound: Math.round(f.epsilon * 2 * (samples.length + events.length) * 100) / 100,
+        hash_id: f.hashUser()
       }
     };
+  }
+
+  /**
+   * Build the payload that may leave the page from the raw in-memory data:
+   *   1. (optional) uniform subsample,
+   *   2. independent Laplace noise on every released x/y,
+   *   3. velocity & acceleration recomputed from the *noisy* positions.
+   * Step 3 matters: kinematics derived from raw positions would let anyone integrate
+   * them and undo the position noise. Deriving them from released values is pure
+   * post-processing and adds no privacy loss.
+   */
+  release() {
+    const f = this.privacyFilter;
+    const maxPoints = this.config.maxReleasedSamples || 10000;
+    let raw = this.samples;
+    if (this.config.subsampleRate && this.config.subsampleRate < 1) {
+      raw = f.subsample(raw, this.config.subsampleRate);
+    }
+    if (raw.length > maxPoints) {
+      const stride = raw.length / maxPoints;
+      raw = Array.from({ length: maxPoints }, (_, i) => raw[Math.floor(i * stride)]);
+    }
+
+    const samples = raw.map((r) => ({
+      t: Math.round(r.t * 100) / 100,
+      x: Math.round((r.x + f.laplaceNoise()) * 100) / 100,
+      y: Math.round((r.y + f.laplaceNoise()) * 100) / 100,
+      pressure: r.pressure,
+      button_state: r.button_state
+    }));
+    deriveKinematics(samples, this.config.maxVelocity || 5000);
+
+    const events = this.interactionEvents.map((e) => ({
+      ...e,
+      x: Math.round((e.x + f.laplaceNoise()) * 100) / 100,
+      y: Math.round((e.y + f.laplaceNoise()) * 100) / 100
+    }));
+    return { samples, events };
   }
 
   /**
@@ -787,5 +802,5 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { CursorTracker, CircularVelocityBuffer, LocalPrivacyFilter, ConsentManager, categorizeElement };
+  module.exports = { CursorTracker, CircularVelocityBuffer, LocalPrivacyFilter, ConsentManager, categorizeElement, deriveKinematics };
 }

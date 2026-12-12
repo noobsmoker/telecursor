@@ -100,7 +100,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Update privacy level display
   function updatePrivacyUI() {
     const epsilon = settings.epsilon || 3.0;
-    privacyLevel.textContent = `ε = ${epsilon}`;
+    privacyLevel.textContent = `noise ε = ${epsilon} (per coordinate)`;
   }
   
   // Open settings page

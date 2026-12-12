@@ -5,6 +5,7 @@
  * Optimized with in-memory caching.
  */
 
+import { requireAdmin } from '../middleware/adminAuth.js';
 import { Router } from 'express';
 
 export function createStatsRoutes(db) {
@@ -201,7 +202,7 @@ export function createStatsRoutes(db) {
    * Invalidate cache (for admin/debugging)
    * B-010: Fixed - use secure comparison, require env var
    */
-  router.post('/invalidate-cache', (req, res) => {
+  router.post('/invalidate-cache', requireAdmin, (req, res) => {
     const adminSecret = process.env.ADMIN_SECRET;
     
     // B-010: Fail if no admin secret configured

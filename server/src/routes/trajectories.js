@@ -9,6 +9,7 @@
 import { Router } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import crypto from 'crypto';
+import { requireAdmin } from '../middleware/adminAuth.js';
 
 // B-002: Input validation schemas
 const VALIDATION = {
@@ -285,8 +286,9 @@ export function createTrajectoryRoutes(db) {
         eventCounts.scroll
       );
 
-      // Batch insert samples (every 10th for storage efficiency)
-      const downsampleRate = 10;
+      // Store every released sample by default: this is a motor-level dataset and silently
+      // keeping 1-in-10 would turn 50 Hz dynamics into 5 Hz. Opt in to downsampling explicitly.
+      const downsampleRate = Math.max(1, parseInt(process.env.TELECURSOR_STORE_DOWNSAMPLE || '1', 10) || 1);
       for (let i = 0; i < samples.length; i += downsampleRate) {
         const s = samples[i];
         insertSampleBatch.run(
@@ -327,7 +329,7 @@ export function createTrajectoryRoutes(db) {
    * GET /api/v1/trajectories/:id
    * Get a specific trajectory (anonymized)
    */
-  router.get('/:id', (req, res) => {
+  router.get('/:id', requireAdmin, (req, res) => {
     try {
       const { id } = req.params;
       
@@ -347,17 +349,14 @@ export function createTrajectoryRoutes(db) {
         return res.status(404).json({ error: 'Trajectory not found' });
       }
 
-      // Parallel fetch samples and events
-      const [samples, events] = Promise.all([
-        db.prepare(`
-          SELECT t_ms, x, y, vx, vy FROM trajectory_samples 
-          WHERE trajectory_id = ? ORDER BY t_ms
-        `).all(id),
-        db.prepare(`
-          SELECT t_ms, event_type, x, y, target_tag, target_role, target_category
-          FROM interaction_events WHERE trajectory_id = ? ORDER BY t_ms
-        `).all(id)
-      ]);
+      const samples = db.prepare(`
+        SELECT t_ms, x, y, vx, vy FROM trajectory_samples 
+        WHERE trajectory_id = ? ORDER BY t_ms
+      `).all(id);
+      const events = db.prepare(`
+        SELECT t_ms, event_type, x, y, target_tag, target_role, target_category
+        FROM interaction_events WHERE trajectory_id = ? ORDER BY t_ms
+      `).all(id);
 
       res.json({
         trajectory_id: trajectory.id,
@@ -394,7 +393,7 @@ export function createTrajectoryRoutes(db) {
    * GET /api/v1/trajectories
    * Query trajectories with filters
    */
-  router.get('/', (req, res) => {
+  router.get('/', requireAdmin, (req, res) => {
     try {
       const { 
         domain_category, 
@@ -456,7 +455,7 @@ export function createTrajectoryRoutes(db) {
    * DELETE /api/v1/trajectories/:id
    * Delete a trajectory (user request)
    */
-  router.delete('/:id', (req, res) => {
+  router.delete('/:id', requireAdmin, (req, res) => {
     try {
       const { id } = req.params;
       
@@ -465,10 +464,13 @@ export function createTrajectoryRoutes(db) {
         return res.status(400).json({ error: 'Invalid trajectory ID format' });
       }
       
-      const result = db.prepare(`
-        UPDATE trajectories SET deleted_at = datetime('now') 
-        WHERE id = ? AND deleted_at IS NULL
-      `).run(id);
+      // Hard delete (samples, events, then the row) so data is actually removed, not just hidden.
+      const hardDelete = db.transaction((tid) => {
+        db.prepare('DELETE FROM trajectory_samples WHERE trajectory_id = ?').run(tid);
+        db.prepare('DELETE FROM interaction_events WHERE trajectory_id = ?').run(tid);
+        return db.prepare('DELETE FROM trajectories WHERE id = ?').run(tid);
+      });
+      const result = hardDelete(id);
       
       if (result.changes === 0) {
         return res.status(404).json({ error: 'Trajectory not found' });

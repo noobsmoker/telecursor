@@ -56,12 +56,8 @@ jobs:
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install numpy pyyaml pytest pandas
 
-      - name: Bot detector tests (blocking)
-        run: PYTHONPATH=dataset/preprocessing python -m pytest tests/test_bot_detector.py -v
-
-      - name: Model and privacy tests (not yet blocking - import paths unverified)
-        continue-on-error: true
-        run: python -m pytest tests/test_model.py tests/test_privacy.py tests/test_integration.py -v --tb=short
+      - name: Python tests (model, privacy, DP-SGD, bot detector)
+        run: python -m pytest tests -v --tb=short
 
   # Test Node.js code
   test-node:
@@ -94,6 +90,7 @@ jobs:
         run: cd server && npm install --no-audit --no-fund
       - name: Start server and run smoke test
         run: |
+          export TELECURSOR_ADMIN_TOKEN=ci-only-admin-token-0123456789
           (cd server && node src/index.js --port 3000 &)
           for i in $(seq 1 20); do curl -sf localhost:3000/health && break; sleep 1; done
           node scripts/e2e_smoke.js http://localhost:3000

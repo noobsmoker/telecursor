@@ -1,5 +1,7 @@
 # TeleCursor - Open Cursor Intelligence Infrastructure
 
+> **Status:** this document describes the target design. For what is implemented today, and what the privacy mechanisms do and do not guarantee, see [docs/PRIVACY.md](docs/PRIVACY.md).
+
 **Mission:** Build open-source infrastructure for understanding human-computer interaction at the motor level through transparent, opt-in cursor telemetry.
 
 **The Vision:** A public dataset ("CursorNet") capturing the physics of human attention and decision-making in the wild — enabling research and models that understand how humans actually navigate the web.
@@ -170,7 +172,7 @@ telecursor/
 
 | Threat | Mitigation |
 |--------|------------|
-| Membership inference | DP-SGD training (ε ≤ 3.0) |
+| Membership inference | DP-SGD training (target ε ≤ 3.0; trainer implemented, not yet applied to a released model) |
 | Attribute inference | Per-user gradient clipping |
 | Reconstruction | Local DP noise + k-anonymity |
 | Linkage | k-anonymity in release (k≥5) |
