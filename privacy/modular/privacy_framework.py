@@ -64,6 +64,9 @@ class GaussianMechanism(PrivacyMechanism):
     """
     Gaussian mechanism for differential privacy
     Adds Gaussian noise (requires stronger assumptions for DP).
+
+    NOTE: the classical sigma = sensitivity * sqrt(2 ln(1.25/delta)) / epsilon calibration
+    is only valid for epsilon < 1; `apply` rejects larger epsilon.
     """
     
     def __init__(self, sensitivity: float = 1.0, delta: float = 1e-5):
@@ -73,6 +76,8 @@ class GaussianMechanism(PrivacyMechanism):
     
     def apply(self, data: np.ndarray, epsilon: float) -> np.ndarray:
         """Add Gaussian noise to data"""
+        if not (0 < epsilon < 1):
+            raise ValueError("classical Gaussian mechanism calibration requires 0 < epsilon < 1")
         # Compute sigma for (epsilon, delta)-DP
         sigma = self.sensitivity * np.sqrt(2 * np.log(1.25 / self.delta)) / epsilon
         noise = np.random.normal(0, sigma, data.shape)
@@ -104,9 +109,13 @@ class RandomizedResponse(PrivacyMechanism):
         """Apply randomized response"""
         p_true = np.exp(epsilon) / (np.exp(epsilon) + self.domain_size - 1)
         
-        # Flip with probability (1 - p_true)
+        # With probability (1 - p_true) report one of the *other* values uniformly.
+        # (Re-drawing from the whole domain could re-pick the true value and would
+        # make the mechanism leak more than epsilon.)
+        data = np.asarray(data)
         flip = np.random.random(data.shape) > p_true
-        randomized = np.where(flip, np.random.randint(0, self.domain_size, data.shape), data)
+        other = (data + np.random.randint(1, self.domain_size, data.shape)) % self.domain_size
+        randomized = np.where(flip, other, data)
         
         self._privacy_spent += epsilon
         return randomized

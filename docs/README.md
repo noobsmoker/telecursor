@@ -23,7 +23,7 @@ TeleCursor creates **CursorNet** — the first open dataset capturing the full p
 
 ### 📡 Collect
 
-A browser extension that captures cursor physics with local differential privacy
+A browser extension that captures cursor physics, with in-browser noise and data minimisation
 
 [Get the Extension →](browser-extension/)
 
@@ -118,9 +118,9 @@ Open the extension, grant consent, and start browsing. Your cursor data contribu
 
 | Layer | Protection |
 |-------|------------|
-| **Client-side** | Laplace noise, temporal subsampling |
-| **Training** | DP-SGD (ε ≤ 3.0) |
-| **Storage** | k-anonymity (k ≥ 5) |
+| **Client-side** | Per-coordinate Laplace noise (obfuscation), data minimisation |
+| **Training** | DP-SGD trainer + verified RDP accountant (not yet applied to a released model) |
+| **Storage** | Admin-token access control, hard delete; encryption at rest and retention purge not yet implemented |
 | **User control** | Granular consent, data export, deletion |
 
 [Privacy Deep Dive →](privacy/)

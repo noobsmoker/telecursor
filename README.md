@@ -11,7 +11,7 @@ Open infrastructure for cursor behavior research. Dataset and models for underst
 
 | Feature | Description |
 |---------|-------------|
-| **Differential Privacy** | ε ≤ 3.0 local DP in browser before transmission |
+| **Privacy** | Per-coordinate noise in the browser (obfuscation, not an end-to-end DP guarantee); DP-SGD trainer with a verified accountant |
 | **Causal Transformers** | RoPE + SwiGLU architecture for cursor dynamics |
 | **Bot Detection** | Automated trajectory filtering with ML classifiers |
 | **Manifest V3** | Modern Chrome/Firefox extension |
@@ -21,7 +21,7 @@ Open infrastructure for cursor behavior research. Dataset and models for underst
 
 ## Overview
 
-TeleCursor collects opt-in cursor telemetry with formal differential privacy guarantees (ε ≤ 3.0) and trains foundation models on human navigation patterns. The system comprises:
+TeleCursor collects opt-in cursor telemetry with in-browser noise and data minimisation (see [docs/PRIVACY.md](docs/PRIVACY.md) for exactly what is and is not guaranteed) and trains foundation models on human navigation patterns. The system comprises:
 
 - **Browser extension**: Captures cursor trajectories with local privacy enforcement
 - **Server**: Receives, validates, and stores anonymized telemetry
@@ -137,7 +137,7 @@ python train.py --data-dir /path/to/trajectories --config config.yaml
 
 ## Privacy Architecture
 
-Local differential privacy (Laplace mechanism, ε=3.0) applied in browser before transmission. Server receives only noisy aggregates. See [docs/PRIVACY.md](docs/PRIVACY.md) for formal guarantees and threat model.
+Laplace noise is added to every coordinate in the browser before upload; selectors, text and exact geometry are dropped. This is obfuscation, not an end-to-end differential-privacy guarantee for a trajectory. Formal guarantees apply to DP-SGD model training only (trainer implemented, not yet applied to a released model). [docs/PRIVACY.md](docs/PRIVACY.md) lists what is implemented, partial, and not implemented.
 
 ## Contributing
 
