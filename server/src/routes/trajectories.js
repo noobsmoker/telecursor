@@ -57,6 +57,12 @@ function validateInput(data, schema) {
     }
   }
   
+  // Privacy parameter sanity: reject missing/absurd per-sample epsilon
+  const eps = data.anonymization && data.anonymization.epsilon;
+  if (eps !== undefined && (typeof eps !== 'number' || !(eps > 0) || eps > 10)) {
+    errors.push('anonymization.epsilon must be a number in (0, 10]');
+  }
+
   // Validate samples array
   if (data.samples) {
     if (!Array.isArray(data.samples)) {
@@ -221,8 +227,10 @@ export function createTrajectoryRoutes(db) {
       }
     }
     
-    res.status(201).json({
-      success: true,
+    // 201 all stored, 207 partially stored, 422 nothing stored
+    const status = successCount === trajectories.length ? 201 : successCount > 0 ? 207 : 422;
+    res.status(status).json({
+      success: successCount > 0,
       total: trajectories.length,
       succeeded: successCount,
       failed: errorCount,

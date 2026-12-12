@@ -51,13 +51,17 @@ jobs:
           cache: 'pip'
           cache-dependency-path: requirements.txt
       
-      - name: Install dependencies
+      - name: Install dependencies (CPU torch)
         run: |
-          pip install -r requirements.txt || true
-      
-      - name: Run Python tests
-        run: |
-          cd models/stage1_cursor_dynamics && python -m pytest ../../tests/ -v --tb=short || true
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy pyyaml pytest pandas
+
+      - name: Bot detector tests (blocking)
+        run: PYTHONPATH=dataset/preprocessing python -m pytest tests/test_bot_detector.py -v
+
+      - name: Model and privacy tests (not yet blocking - import paths unverified)
+        continue-on-error: true
+        run: python -m pytest tests/test_model.py tests/test_privacy.py tests/test_integration.py -v --tb=short
 
   # Test Node.js code
   test-node:

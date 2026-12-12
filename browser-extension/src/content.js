@@ -693,6 +693,12 @@ class CursorTracker {
         personal_data_scrubbed: true,
         local_dp_applied: true,
         epsilon: this.privacyFilter.epsilon,
+        // Noise is independent per sample, so by basic composition the guarantee for the
+        // whole trajectory degrades to at most epsilon * n_samples. Reported so that
+        // researchers can account for it instead of assuming epsilon is end-to-end.
+        epsilon_per_sample: this.privacyFilter.epsilon,
+        epsilon_session_bound: Math.round(this.privacyFilter.epsilon * samples.length * 100) / 100,
+        noise_mechanism: 'laplace_per_sample_xy',
         hash_id: this.privacyFilter.hashUser()
       }
     };
