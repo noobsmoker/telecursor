@@ -12,7 +12,7 @@ global.chrome = {
 };
 
 const {
-  CircularVelocityBuffer, LocalPrivacyFilter, categorizeElement
+  CircularVelocityBuffer, LocalPrivacyFilter, categorizeElement, CursorGlow
 } = require('../browser-extension/src/content.js');
 const { validateTrajectory } = require('../browser-extension/src/background.js');
 
@@ -141,4 +141,26 @@ test('deriveKinematics clamps to a human velocity limit', () => {
   const s = [{ t: 0, x: 0, y: 0 }, { t: 1, x: 1e6, y: 0 }, { t: 2, x: 2e6, y: 0 }];
   deriveKinematics(s, 5000);
   assert.strictEqual(s[1].vx, 5000);
+});
+
+test('CursorGlow mounts a closed, inert indicator and removes it cleanly', () => {
+  const listeners = {}; let appended = null; let attachMode = null; let removed = false;
+  const root = { innerHTML: '', querySelector: () => ({ textContent: '', style: {}, classList: { toggle() {}, add() {} } }) };
+  const host = { setAttribute() {}, attachShadow: (o) => { attachMode = o.mode; return root; }, remove() { removed = true; } };
+  global.document = {
+    createElement: () => host,
+    documentElement: { appendChild: (n) => { appended = n; } },
+    addEventListener: (t, fn) => { listeners[t] = fn; },
+    removeEventListener: (t) => { delete listeners[t]; }
+  };
+  const g = new CursorGlow();
+  g.mount();
+  assert.strictEqual(attachMode, 'closed');            // page scripts cannot reach inside
+  assert.strictEqual(appended, host);
+  assert.ok(root.innerHTML.includes('pointer-events: none'));
+  assert.ok(root.innerHTML.includes('prefers-reduced-motion'));
+  assert.ok(listeners.mousemove);
+  g.unmount();
+  assert.ok(removed && !listeners.mousemove);
+  delete global.document;
 });
