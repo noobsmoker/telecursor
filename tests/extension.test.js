@@ -116,7 +116,10 @@ test('release does not mutate raw samples and never emits raw coordinates', () =
   const { samples } = t.release();
   assert.strictEqual(t.samples[5].x, 100 + 10);
   const exact = samples.filter((s) => rawXs.has(s.x)).length;
-  assert.ok(exact < samples.length * 0.01, 'almost no released x should equal a raw x');
+  // A noised value rounded to 0.01px lands exactly on a raw integer with probability ~0.75%
+  // (expected ~3 of 400). A 5% ceiling is ~10 sigma away, so this is not flaky, yet still
+  // fails loudly if raw coordinates were released un-noised (that would be ~100%).
+  assert.ok(exact < samples.length * 0.05, `${exact} of ${samples.length} released x equal a raw x`);
 });
 
 test('payload labels the guarantee honestly', () => {
