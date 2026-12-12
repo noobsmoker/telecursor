@@ -122,6 +122,12 @@ export function createTrajectoryRoutes(db) {
     try {
       const data = req.body;
       
+      // Handle batch submission first: the extension always posts { trajectories: [...] },
+      // and each item is validated individually inside handleBatchSubmit.
+      if (data && data.trajectories && Array.isArray(data.trajectories)) {
+        return handleBatchSubmit(data.trajectories, db, res);
+      }
+
       // B-002: Validate input to prevent injection attacks
       const validationErrors = validateInput(data, VALIDATION.trajectory);
       if (validationErrors.length > 0) {
@@ -130,11 +136,6 @@ export function createTrajectoryRoutes(db) {
           error: 'Validation failed',
           details: validationErrors
         });
-      }
-      
-      // Handle batch submission
-      if (data.trajectories && Array.isArray(data.trajectories)) {
-        return handleBatchSubmit(data.trajectories, db, res);
       }
       
       // Single trajectory submission (existing code)
@@ -182,15 +183,19 @@ export function createTrajectoryRoutes(db) {
    * Handle batch trajectory submission
    */
   function handleBatchSubmit(trajectories, db, res) {
+    if (trajectories.length > 100) {
+      return res.status(413).json({ error: 'Batch too large (max 100 trajectories)' });
+    }
     const results = [];
     let successCount = 0;
     let errorCount = 0;
     
     for (const data of trajectories) {
       try {
-        // Validate required fields
-        if (!data.session_context || !data.samples?.length || !data.anonymization) {
-          results.push({ error: 'Missing required fields' });
+        // Validate required fields and structure (same rules as single submit)
+        const itemErrors = validateInput(data || {}, VALIDATION.trajectory);
+        if (itemErrors.length > 0) {
+          results.push({ error: 'Validation failed', details: itemErrors });
           errorCount++;
           continue;
         }

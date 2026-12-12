@@ -63,9 +63,19 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (isTracking) {
         await chrome.runtime.sendMessage({ type: 'STOP_TRACKING' });
         isTracking = false;
+        await loadStats();
       } else {
         const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-        await chrome.runtime.sendMessage({ type: 'START_TRACKING', tabId: tab.id });
+        const res = await chrome.runtime.sendMessage({ type: 'START_TRACKING', tabId: tab.id });
+        if (!res || !res.success) {
+          if (res && res.reason === 'no_consent') {
+            alert('Please opt in on the settings page first. Nothing is collected until you do.');
+            chrome.runtime.openOptionsPage();
+          } else {
+            alert((res && res.error) || 'Could not start tracking on this page.');
+          }
+          return;
+        }
         isTracking = true;
       }
       updateStatusUI();

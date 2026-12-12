@@ -18,14 +18,13 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '20'
-          cache: 'npm'
-          cache-dependency-path: server/package-lock.json
       
       - name: Install dependencies
-        run: cd server && npm ci
+        run: cd server && npm install --no-audit --no-fund
       
-      - name: Run ESLint
-        run: cd server && npm run lint || true
+      - name: Syntax check JavaScript
+        run: |
+          for f in $(git ls-files 'server/src/**/*.js' 'browser-extension/src/**/*.js'); do node --check "$f"; done
       
       - name: Run Python lint
         uses: actions/setup-python@v5
@@ -71,14 +70,12 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '20'
-          cache: 'npm'
-          cache-dependency-path: server/package-lock.json
       
       - name: Install dependencies
-        run: cd server && npm ci
+        run: cd server && npm install --no-audit --no-fund
       
-      - name: Run tests
-        run: cd server && npm test || true
+      - name: Run extension unit tests
+        run: node --test tests/extension.test.js
 
   # Build Docker
   docker:
@@ -116,7 +113,7 @@ jobs:
           node-version: '20'
       
       - name: Install dependencies
-        run: cd server && npm ci
+        run: cd server && npm install --no-audit --no-fund
       
       - name: Audit dependencies
         run: cd server && npm audit --audit-level=moderate || true

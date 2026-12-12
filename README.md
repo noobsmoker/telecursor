@@ -30,6 +30,22 @@ TeleCursor collects opt-in cursor telemetry with formal differential privacy gua
 
 All components are open source. Data collection is strictly opt-in. No exclusive commercial rights reserved.
 
+## How the extension sees what the cursor is over
+
+TeleCursor is a Manifest V3 browser extension. A content script runs inside each page and listens for
+`mousemove`, `click`, `scroll` and hover events. For each interaction it reads the element under the
+cursor from the DOM (`event.target`, `getBoundingClientRect`, `getComputedStyle`) and keeps only a
+generalized description: tag, ARIA role, a coarse category (button, link, input, ...), bounding box and
+font size. Selectors, ids, classes and text are discarded in the browser. It sees the DOM of web pages
+only - not screenshots, other tabs, or desktop applications.
+
+Collection is off until you opt in on the extension's settings page, and then only runs on a tab where
+you switch tracking on.
+
+> **Privacy note:** noise is added independently to every sample. That hides exact pixel positions, but
+> the formal budget of a whole trajectory composes over its samples, so treat the "epsilon <= 3.0" figure
+> as a per-sample parameter, not an end-to-end guarantee for a session.
+
 ## Documentation
 
 | Doc | Description |
