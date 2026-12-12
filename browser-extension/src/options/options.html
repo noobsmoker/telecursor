@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TeleCursor Settings</title>
+  <style>
+    body { font: 15px/1.5 system-ui, sans-serif; max-width: 640px; margin: 2rem auto; padding: 0 1rem; color: #1a1a1a; }
+    h1 { font-size: 1.4rem; }
+    fieldset { border: 1px solid #ccc; border-radius: 8px; margin: 1rem 0; padding: 1rem; }
+    ul { margin: .25rem 0 .75rem 1.25rem; padding: 0; }
+    label { display: block; margin: .5rem 0; }
+    button { padding: .5rem 1rem; border-radius: 6px; border: 1px solid #888; background: #f4f4f4; cursor: pointer; }
+    #status { margin-left: .75rem; color: #0a7a2f; }
+  </style>
+</head>
+<body>
+  <h1>TeleCursor settings</h1>
+  <p>Nothing is recorded or uploaded until you opt in below. You can withdraw at any time.</p>
+
+  <fieldset>
+    <legend>What is collected (only while tracking is switched on for a tab)</legend>
+    <ul>
+      <li>Cursor position, speed and acceleration, with random noise added in your browser</li>
+      <li>Clicks, scrolls and hovers, with the <em>type</em> of element under the cursor (e.g. button, link)</li>
+      <li>Viewport size and device type</li>
+    </ul>
+    <strong>Never collected:</strong>
+    <ul>
+      <li>Typed text, passwords or form values (keystrokes are logged only as "typing happened")</li>
+      <li>Page text, CSS selectors, element ids/classes, or full URLs (only the domain and path)</li>
+    </ul>
+  </fieldset>
+
+  <label><input type="checkbox" id="consent"> I consent to contributing anonymized cursor data to the open research dataset.</label>
+  <label>Upload server (leave blank for the default)
+    <input type="url" id="serverUrl" placeholder="https://..." style="width:100%">
+  </label>
+  <p><button id="save">Save</button><span id="status" role="status"></span></p>
+  <script src="options.js"></script>
+</body>
+</html>

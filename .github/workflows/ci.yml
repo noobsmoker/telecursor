@@ -18,14 +18,13 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '20'
-          cache: 'npm'
-          cache-dependency-path: server/package-lock.json
       
       - name: Install dependencies
-        run: cd server && npm ci
+        run: cd server && npm install --no-audit --no-fund
       
-      - name: Run ESLint
-        run: cd server && npm run lint || true
+      - name: Syntax check JavaScript
+        run: |
+          for f in $(git ls-files 'server/src/**/*.js' 'browser-extension/src/**/*.js'); do node --check "$f"; done
       
       - name: Run Python lint
         uses: actions/setup-python@v5
@@ -52,13 +51,17 @@ jobs:
           cache: 'pip'
           cache-dependency-path: requirements.txt
       
-      - name: Install dependencies
+      - name: Install dependencies (CPU torch)
         run: |
-          pip install -r requirements.txt || true
-      
-      - name: Run Python tests
-        run: |
-          cd models/stage1_cursor_dynamics && python -m pytest ../../tests/ -v --tb=short || true
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy pyyaml pytest pandas
+
+      - name: Bot detector tests (blocking)
+        run: PYTHONPATH=dataset/preprocessing python -m pytest tests/test_bot_detector.py -v
+
+      - name: Model and privacy tests (not yet blocking - import paths unverified)
+        continue-on-error: true
+        run: python -m pytest tests/test_model.py tests/test_privacy.py tests/test_integration.py -v --tb=short
 
   # Test Node.js code
   test-node:
@@ -71,14 +74,29 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '20'
-          cache: 'npm'
-          cache-dependency-path: server/package-lock.json
       
       - name: Install dependencies
-        run: cd server && npm ci
+        run: cd server && npm install --no-audit --no-fund
       
-      - name: Run tests
-        run: cd server && npm test || true
+      - name: Run extension unit tests
+        run: node --test tests/extension.test.js
+
+  # Extension -> server end-to-end smoke test
+  e2e:
+    name: E2E Smoke (extension payload -> server)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install server dependencies
+        run: cd server && npm install --no-audit --no-fund
+      - name: Start server and run smoke test
+        run: |
+          (cd server && node src/index.js --port 3000 &)
+          for i in $(seq 1 20); do curl -sf localhost:3000/health && break; sleep 1; done
+          node scripts/e2e_smoke.js http://localhost:3000
 
   # Build Docker
   docker:
@@ -116,7 +134,7 @@ jobs:
           node-version: '20'
       
       - name: Install dependencies
-        run: cd server && npm ci
+        run: cd server && npm install --no-audit --no-fund
       
       - name: Audit dependencies
         run: cd server && npm audit --audit-level=moderate || true

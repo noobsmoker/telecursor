@@ -84,7 +84,10 @@ class LocalPrivacyFilter {
   }
 
   laplaceNoise() {
-    const u = Math.random() - 0.5;
+    // Cryptographically secure uniform in (-0.5, 0.5); never exactly +/-0.5
+    const buf = new Uint32Array(1);
+    crypto.getRandomValues(buf);
+    const u = (buf[0] + 0.5) / 4294967296 - 0.5;
     return -this.sensitivity / this.epsilon * Math.sign(u) * Math.log(1 - 2 * Math.abs(u));
   }
 
@@ -95,17 +98,41 @@ class LocalPrivacyFilter {
   }
 
   hashUser() {
-    return crypto.randomUUID ? crypto.randomUUID() : 'anonymous-' + Date.now();
+    return uuidv4();
   }
 
-  generalizeContext(event) {
-    if (!event.target) return event;
-    const generalized = { ...event };
-    if (generalized.target && generalized.target.text_content) {
-      generalized.target.text_content = '[REDACTED]';
-    }
-    return generalized;
+  /**
+   * Reduce a DOM snapshot to non-identifying structure only.
+   * Drops the CSS selector (ids/classes can identify a user or page) and any text.
+   */
+  generalizeContext(snapshot) {
+    if (!snapshot || snapshot.error) return null;
+    return {
+      tag: snapshot.tag,
+      role: snapshot.role,
+      semantic_category: categorizeElement(snapshot.tag, snapshot.role),
+      bounding_box: snapshot.bounding_box,
+      visual_features: {
+        font_size: snapshot.visual_features.font_size,
+        font_weight: snapshot.visual_features.font_weight,
+        is_in_viewport: snapshot.visual_features.is_in_viewport
+      }
+    };
   }
+}
+
+function categorizeElement(tag, role) {
+  tag = (tag || '').toLowerCase();
+  role = role || '';
+  if (tag === 'nav' || role === 'navigation' || role === 'menu') return 'navigation';
+  if (tag === 'button' || role === 'button') return 'button';
+  if (tag === 'a' || role === 'link') return 'link';
+  if (['input', 'textarea', 'select'].includes(tag) || role === 'textbox' || role === 'combobox') return 'input';
+  if (['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'span', 'label'].includes(tag)) return 'text';
+  if (['img', 'video', 'canvas', 'svg', 'picture'].includes(tag) || role === 'img') return 'media';
+  if (['ul', 'ol', 'li'].includes(tag)) return 'list';
+  if (['div', 'section', 'article', 'main', 'aside', 'header', 'footer', 'form'].includes(tag)) return 'container';
+  return 'other';
 }
 
 /**
@@ -115,25 +142,26 @@ class LocalPrivacyFilter {
 class ConsentManager {
   constructor() {
     this.storageKey = 'telecursor_consent';
+    this.granted = false;
+  }
+
+  /**
+   * Consent lives in extension storage (not the page's localStorage, which
+   * the host page can read and forge). It is only ever set by an explicit
+   * user action in the options page - never auto-granted.
+   */
+  async load() {
+    try {
+      const r = await chrome.storage.local.get(this.storageKey);
+      this.granted = r[this.storageKey] === 'granted';
+    } catch (e) {
+      this.granted = false;
+    }
+    return this.granted;
   }
 
   hasConsent() {
-    try {
-      return localStorage.getItem(this.storageKey) === 'granted';
-    } catch (e) {
-      return false;
-    }
-  }
-
-  requestConsent() {
-    if (!localStorage.getItem(this.storageKey)) {
-      localStorage.setItem(this.storageKey, 'granted');
-    }
-    return this.hasConsent();
-  }
-
-  revokeConsent() {
-    localStorage.removeItem(this.storageKey);
+    return this.granted;
   }
 }
 
@@ -154,6 +182,7 @@ class CursorTracker {
     this.interactionEvents = [];
     this.sessionStart = null;
     this.lastSample = null;
+    this.lastSampleWall = 0;
     this.isTracking = false;
     this.sessionId = this.generateUUID();
     this.glowStyleId = 'telecursor-glow-style';
@@ -189,6 +218,7 @@ class CursorTracker {
     
     this.sessionId = this.generateUUID();
     this.sessionStart = Date.now();
+    this.lastSampleWall = 0;
     this.samples = [];
     this.interactionEvents = [];
     this.lastSample = null;
@@ -227,10 +257,6 @@ class CursorTracker {
     const style = document.createElement('style');
     style.id = this.glowStyleId;
     style.textContent = `
-      * {
-        cursor: none !important;
-      }
-      
       .telecursor-glow {
         position: fixed !important;
         pointer-events: none !important;
@@ -308,6 +334,8 @@ class CursorTracker {
     document.removeEventListener('click', this.onClick);
     document.removeEventListener('scroll', this.onScroll);
     document.removeEventListener('keydown', this.onKeyDown);
+    document.removeEventListener('mouseover', this.onMouseOver, true);
+    document.removeEventListener('mouseout', this.onMouseOut, true);
     
     // Clear hover timer
     if (this.hoverTimer) {
@@ -341,7 +369,10 @@ class CursorTracker {
     if (!this.isTracking) return;
     
     const now = performance.now();
-    const t = now - this.sessionStart;
+    const minInterval = 1000 / this.config.sampleRate;
+    if (now - this.lastSampleWall < minInterval) return;
+    this.lastSampleWall = now;
+    const t = Date.now() - this.sessionStart;
     
     // Calculate raw velocity from position delta
     let rawVx = 0, rawVy = 0;
@@ -384,7 +415,8 @@ class CursorTracker {
     this.lastSample = sanitized;
     
     if (t > this.config.maxSessionDuration) {
-      return this.stop();
+      const data = this.stop();
+      if (data && this.onSession) this.onSession(data);
     }
   }
 
@@ -471,7 +503,7 @@ class CursorTracker {
    * Initialize hover tracking using mouseover/mouseout
    */
   initHoverTracking() {
-    document.addEventListener('mouseover', (event) => {
+    this.onMouseOver = (event) => {
       if (!this.isTracking) return;
       
       const target = event.target;
@@ -483,9 +515,9 @@ class CursorTracker {
         this.hoverTarget = target;
         this.recordInteraction('hover_start', event);
       }, 300);
-    }, true);
-    
-    document.addEventListener('mouseout', (event) => {
+    };
+
+    this.onMouseOut = (event) => {
       if (!this.isTracking) return;
       
       if (this.hoverTimer) {
@@ -497,14 +529,17 @@ class CursorTracker {
         this.recordInteraction('hover_end', event);
         this.hoverTarget = null;
       }
-    }, true);
+    };
+
+    document.addEventListener('mouseover', this.onMouseOver, true);
+    document.addEventListener('mouseout', this.onMouseOut, true);
   }
 
   /**
    * Record an interaction event with DOM context
    */
   recordInteraction(type, event, extra = {}) {
-    const t = performance.now() - this.sessionStart;
+    const t = Date.now() - this.sessionStart;
     const target = event.target;
     
     let domContext = null;
@@ -521,9 +556,7 @@ class CursorTracker {
       ...extra
     };
     
-    if (domContext) {
-      interactionEvent.target = this.privacyFilter.generalizeContext(interactionEvent);
-    }
+    interactionEvent.target = domContext ? this.privacyFilter.generalizeContext(domContext) : null;
     
     this.interactionEvents.push(interactionEvent);
   }
@@ -554,9 +587,9 @@ class CursorTracker {
           font_size: computedStyle.fontSize,
           font_weight: computedStyle.fontWeight,
           is_in_viewport: this.isInViewport(rect),
-          distance_from_previous: this.lastSample ? 
-            Math.sqrt(Math.pow(element.clientX - this.lastSample.x, 2) + 
-                     Math.pow(element.clientY - this.lastSample.y, 2)) : 0
+          distance_from_previous: this.lastSample ?
+            Math.round(Math.hypot(rect.x + rect.width / 2 - this.lastSample.x,
+                                  rect.y + rect.height / 2 - this.lastSample.y)) : 0
         }
       };
     } catch (e) {
@@ -659,6 +692,13 @@ class CursorTracker {
         user_consent: this.consentManager.hasConsent(),
         personal_data_scrubbed: true,
         local_dp_applied: true,
+        epsilon: this.privacyFilter.epsilon,
+        // Noise is independent per sample, so by basic composition the guarantee for the
+        // whole trajectory degrades to at most epsilon * n_samples. Reported so that
+        // researchers can account for it instead of assuming epsilon is end-to-end.
+        epsilon_per_sample: this.privacyFilter.epsilon,
+        epsilon_session_bound: Math.round(this.privacyFilter.epsilon * samples.length * 100) / 100,
+        noise_mechanism: 'laplace_per_sample_xy',
         hash_id: this.privacyFilter.hashUser()
       }
     };
@@ -688,21 +728,64 @@ class CursorTracker {
    * Generate UUID v4
    */
   generateUUID() {
-    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-      const r = Math.random() * 16 | 0;
-      const v = c === 'x' ? r : (r & 0x3 | 0x8);
-      return v.toString(16);
-    });
+    return uuidv4();
   }
 }
 
-// Export for use in content script
-try {
-  window.CursorTracker = CursorTracker;
-  window.CircularVelocityBuffer = CircularVelocityBuffer;
-  window.LocalPrivacyFilter = LocalPrivacyFilter;
-  window.ConsentManager = ConsentManager;
-  console.log('[CursorTelemetry] Classes exported successfully');
-} catch (e) {
-  console.error('[CursorTelemetry] Failed to expose classes:', e);
+/** UUID v4 from CSPRNG (crypto.randomUUID is unavailable on non-secure pages). */
+function uuidv4() {
+  const b = new Uint8Array(16);
+  crypto.getRandomValues(b);
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Wiring: the background worker / popup drive this script via messages.
+// ---------------------------------------------------------------------------
+let activeTracker = null;
+
+async function startTracking(settings = {}) {
+  if (activeTracker && activeTracker.isTracking) return { started: true, already: true };
+  const consent = new ConsentManager();
+  if (!(await consent.load())) return { started: false, reason: 'no_consent' };
+
+  const tracker = new CursorTracker(settings);
+  tracker.consentManager = consent;
+  tracker.onSession = (data) => chrome.runtime.sendMessage({ type: 'SESSION_DATA', data }).catch(() => {});
+  tracker.start();
+  activeTracker = tracker;
+  return { started: true, sessionId: tracker.sessionId };
+}
+
+function stopTracking() {
+  if (!activeTracker) return { stopped: true, delivered: false };
+  const data = activeTracker.stop();
+  activeTracker = null;
+  if (data) {
+    chrome.runtime.sendMessage({ type: 'SESSION_DATA', data }).catch(() => {});
+  }
+  return { stopped: true, delivered: !!data };
+}
+
+if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (message.type === 'INIT_TRACKING') {
+      startTracking(message.settings).then(sendResponse);
+      return true;
+    }
+    if (message.type === 'STOP_TRACKING_TAB') {
+      sendResponse(stopTracking());
+    }
+    return false;
+  });
+
+  // Flush the session if the page is being closed or navigated away
+  window.addEventListener('pagehide', () => { if (activeTracker) stopTracking(); });
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { CursorTracker, CircularVelocityBuffer, LocalPrivacyFilter, ConsentManager, categorizeElement };
 }

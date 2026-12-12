@@ -16,9 +16,10 @@ import { createStatsRoutes } from './routes/stats.js';
 import { consentMiddleware } from './middleware/consent.js';
 import { rateLimitMiddleware } from './middleware/rateLimit.js';
 import { loggingMiddleware } from './middleware/logging.js';
-import yargs from 'yargs/yargs.js';
+import yargs from 'yargs';
+import { hideBin } from 'yargs/helpers';
 
-const argv = yargs(process.argv.slice(2))
+const argv = yargs(hideBin(process.argv))
   .option('port', {
     alias: 'p',
     type: 'number',
